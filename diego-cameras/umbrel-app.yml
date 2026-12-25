@@ -2,16 +2,26 @@ manifestVersion: 1
 id: diego-cameras
 category: networking
 name: Câmeras do Diego
-version: "1.4.3"
-tagline: "Suas câmeras Yoosee com alerta de pessoa, carro e animal, gravações e Google Drive"
+version: "1.5.0"
+tagline: "Suas câmeras Yoosee e a campainha LiveHome: alertas, gravações e Google Drive"
 icon: "https://raw.githubusercontent.com/diegogenio18/cameras-do-diego-umbrel/main/diego-cameras/icon.png"
 description: >-
   Recebe as câmeras Yoosee pela Conexão NVR (RTSP), detecta pessoa, carro e
   animal de forma leve (liga/desliga e confiança mínima por câmera), grava
   só eventos e/ou 24 horas com liga/desliga por câmera, controla
   o limite de espaço e envia os alertas ao Google Drive pelo rclone.
-  Todas as opções são ajustáveis no painel, em português.
+  Também recebe a campainha LiveHome/EKEN pela nuvem com conta secundária
+  compartilhada (toque e movimento com foto quando a nuvem devolve, bateria,
+  horário de silêncio e aviso rápido para o APK). Todas as opções são
+  ajustáveis no painel, em português.
 releaseNotes: >-
+  v1.5.0: campainha LiveHome/EKEN integrada na aba Campainha do painel, com
+  assistente passo a passo em português: conta secundária compartilhada da
+  conta proprietária (QR ou e-mail), chaves extraídas localmente do pacote
+  oficial enviado por você, toque/movimento no histórico com foto quando a
+  nuvem devolve, bateria/wifi/firmware, horário de silêncio, aviso de
+  bateria baixa e foto opcional no Drive. Dados, senha, câmeras, gravações
+  e a conexão do Drive são mantidos; a campainha começa desligada.
   v1.4.3: manifesto aponta a URL do ícone novo (câmera com scanner) para
   o Umbrel exibir o ícone na tela inicial. Sem mudança de comportamento;
   dados, senha, câmeras, gravações e a conexão do Drive são mantidos.
