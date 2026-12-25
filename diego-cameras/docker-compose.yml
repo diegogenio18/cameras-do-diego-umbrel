@@ -13,7 +13,7 @@ services:
       # a tela de login do Umbrel e não conseguiria entrar).
       PROXY_AUTH_ADD: "false"
   web:
-    image: ghcr.io/diegogenio18/cameras-do-diego:1.4.3
+    image: ghcr.io/diegogenio18/cameras-do-diego:1.5.0
     restart: on-failure
     stop_grace_period: 1m
     environment:
