@@ -35,7 +35,7 @@ def check(name, ok, extra=""):
 
 
 server.init_db()
-check("versão é 1.3.1", server.APP_VERSION == "1.3.1", server.APP_VERSION)
+check("versão >= 1.3.1", tuple(map(int, server.APP_VERSION.split("."))) >= (1,3,1), server.APP_VERSION)
 
 # Câmera 1 configurada (IP fictício; rede é toda mockada), 2..5 não.
 with server.db() as c:
@@ -291,7 +291,7 @@ check("HTTP /api/status mantém campos antigos",
                                     "estimate", "workers")),
       str(sorted(status)))
 check("HTTP /api/status traz campos novos com tipos certos",
-      status["version"] == "1.3.1"
+      status["version"] == server.APP_VERSION
       and isinstance(status["cameras_online"], dict)
       and set(status["cameras_online"]) == {"1", "2", "3", "4", "5"}
       and status["cameras_online"]["2"] is False

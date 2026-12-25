@@ -9,6 +9,8 @@ WORKDIR /app
 COPY app/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY app/server.py /app/server.py
+# Modelo SSD MobileNet COCO (pessoa/carro/animal); ver app/models/README-MODELO.md
+COPY app/models /app/models
 
 RUN useradd --create-home --uid 1000 cameras \
  && mkdir -p /data && chown -R cameras:cameras /data /app

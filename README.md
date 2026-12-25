@@ -1,7 +1,8 @@
 # Câmeras do Diego — app para o Umbrel (com ícone na tela inicial)
 
 App próprio para as câmeras Yoosee de casa: foto e ao vivo leve, alerta de
-pessoa com foto, gravação de eventos e/ou 24 horas com liga/desliga por
+pessoa, carro e animal com foto (quadradinho + nome do que foi detectado),
+gravação de eventos e/ou 24 horas com liga/desliga por
 câmera, limite de espaço, linha do tempo e envio dos alertas ao Google
 Drive. Painel em português, na porta **8765** (a mesma que o APK do celular
 usa). Este repositório é a **loja comunitária do Umbrel** do app: é ele que
@@ -92,10 +93,24 @@ primeira abertura o painel pede para criar a senha.
 3. No Umbrel, o app mostra atualização disponível na App Store; atualize
    por lá. Os dados ficam na pasta do app e não se perdem.
 
+## Detecção pessoa/carro/animal (v1.4.0)
+
+Movimento acorda a análise e o modelo leve **SSD MobileNet v1 COCO**
+(300×300, OpenCV DNN, pesos em `app/models/` — fonte e licença Apache 2.0 em
+`app/models/README-MODELO.md`) confirma o que é: pessoa; carro, moto, ônibus
+ou caminhão; ou animal (cachorro, gato, pássaro, cavalo, ovelha, vaca,
+elefante, urso, zebra, girafa). Por câmera: liga/desliga de cada tipo
+(padrão: só pessoa) e confiança mínima (padrão 50%). A foto do alerta leva
+quadradinho + nome, o clipe termina em `-pessoa`/`-carro`/`-animal`, a aba
+Alertas filtra por tipo e a aba Google Drive escolhe quais tipos enviar
+(padrão: só pessoa). Se o modelo faltar/falhar, o app volta a detectar só
+pessoa (HOG antigo) e avisa no painel, sem quebrar.
+
 ## Testes
 
 ```bash
 python3 tests/test_login.py        # senha errada mostra "senha incorreta"
 python3 tests/test_rediscovery.py  # achar a câmera se o IP mudar
+python3 tests/test_v140.py         # pessoa/carro/animal: modelo real, migração, Drive
 python3 tests/test_app.py          # painel, gravação, eventos (precisa de ffmpeg e /tmp/test-cam.mp4)
 ```
