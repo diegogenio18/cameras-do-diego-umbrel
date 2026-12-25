@@ -2,7 +2,7 @@ manifestVersion: 1
 id: diego-cameras
 category: networking
 name: Câmeras do Diego
-version: "1.4.1"
+version: "1.4.2"
 tagline: "Suas câmeras Yoosee com alerta de pessoa, carro e animal, gravações e Google Drive"
 description: >-
   Recebe as câmeras Yoosee pela Conexão NVR (RTSP), detecta pessoa, carro e
@@ -11,6 +11,9 @@ description: >-
   o limite de espaço e envia os alertas ao Google Drive pelo rclone.
   Todas as opções são ajustáveis no painel, em português.
 releaseNotes: >-
+  v1.4.2: ícone novo do app (câmera com scanner), o mesmo do APK.
+  Sem mudança de comportamento; dados, senha, câmeras, gravações e a
+  conexão do Drive são mantidos.
   v1.4.1: o painel vira app instalável no Brave/Chrome (janela própria, sem
   abas), com botão Instalar, notificações de alerta no computador com
   liga/desliga, tela larga aproveitada, ao vivo em tela cheia e botão Sair.
