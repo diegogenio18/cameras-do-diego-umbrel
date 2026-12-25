@@ -1,0 +1,26 @@
+# Câmeras do Diego — instalação pela loja comunitária do Umbrel.
+# A imagem é publicada pelo GitHub Actions no GHCR (ver README.md).
+# A porta continua 8765 de propósito: é a porta que o APK do celular usa,
+# então o app do celular segue funcionando sem mudar o endereço.
+services:
+  app_proxy:
+    environment:
+      APP_HOST: diego-cameras_web_1
+      APP_PORT: 8765
+  web:
+    image: ghcr.io/diegogenio18/cameras-do-diego:1.2.0
+    restart: on-failure
+    stop_grace_period: 1m
+    environment:
+      DATA_DIR: /data
+      PORT: "8765"
+    volumes:
+      - ${APP_DATA_DIR}/data:/data
+    # Limites pensados para o HP Pro 3410 (4 GB RAM, ~1 GB livre).
+    mem_limit: 700m
+    cpus: "2.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

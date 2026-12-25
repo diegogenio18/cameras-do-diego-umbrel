@@ -1,0 +1,27 @@
+manifestVersion: 1
+id: diego-cameras
+category: networking
+name: Câmeras do Diego
+version: "1.2.0"
+tagline: "Suas câmeras Yoosee com alerta de pessoa, gravações e Google Drive"
+description: >-
+  Recebe as câmeras Yoosee pela Conexão NVR (RTSP), detecta pessoa de forma
+  leve, grava só eventos e/ou 24 horas com liga/desliga por câmera, controla
+  o limite de espaço e envia os alertas ao Google Drive pelo rclone.
+  Todas as opções são ajustáveis no painel, em português.
+releaseNotes: >-
+  v1.2.0: correção da mensagem de senha incorreta no login do painel
+  (antes aparecia só a palavra "login" em vermelho) e publicação pela
+  loja comunitária do Umbrel, com ícone na tela inicial.
+developer: Diego
+website: "https://github.com/diegogenio18/cameras-do-diego-umbrel"
+dependencies: []
+repo: "https://github.com/diegogenio18/cameras-do-diego-umbrel"
+support: "https://github.com/diegogenio18/cameras-do-diego-umbrel/issues"
+port: 8765
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: Diego
+submission: ""
