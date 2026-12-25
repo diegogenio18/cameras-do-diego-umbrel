@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Câmeras do Diego — app completo para o Umbrel (v1.2).
+"""Câmeras do Diego — app completo para o Umbrel (v1.3.1).
 
 Recebe as 5 câmeras Yoosee via RTSP (Conexão NVR), detecta pessoa de forma
 leve (movimento acorda a análise; OpenCV HOG confirma), grava eventos e/ou
@@ -31,14 +31,16 @@ import sqlite3
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as _xml_escape
 from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.1"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8765"))
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -617,7 +619,11 @@ def _onvif_parse_device_id(xml_bytes):
     return "|".join((fields.get("Manufacturer", ""), fields.get("Model", ""),
                      serial)).strip("|").lower()
 
-def _onvif_request(url, username, password, use_auth):
+def _onvif_request(url, username, password, use_auth, body_xml=None,
+                   timeout=2):
+    """POST SOAP ONVIF com WS-Security (digest; a senha nunca vai em
+    texto puro no envelope, no log nem em resposta da API).
+    body_xml=None mantém o comportamento original (GetDeviceInformation)."""
     created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     header = ""
     if use_auth and username:
@@ -635,21 +641,23 @@ def _onvif_request(url, username, password, use_auth):
             "<Created xmlns=\"http://docs.oasis-open.org/wss/2004/01/"
             "oasis-200401-wss-wssecurity-utility-1.0.xsd\">%s</Created>"
             "</UsernameToken></Security></s:Header>"
-            % (username, digest, base64.b64encode(nonce).decode(), created))
+            % (_xml_escape(username), digest,
+               base64.b64encode(nonce).decode(), created))
+    if body_xml is None:
+        body_xml = ("<GetDeviceInformation "
+                    "xmlns=\"http://www.onvif.org/ver10/device/wsdl\"/>")
     envelope = (
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
         "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\">"
-        + header +
-        "<s:Body><GetDeviceInformation "
-        "xmlns=\"http://www.onvif.org/ver10/device/wsdl\"/></s:Body></s:Envelope>"
+        + header + "<s:Body>" + body_xml + "</s:Body></s:Envelope>"
     ).encode("utf-8")
     request = urllib.request.Request(
         url, data=envelope, method="POST",
         headers={"Content-Type": "application/soap+xml; charset=utf-8"})
     # Direto na rede local, nunca por proxy do ambiente.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=2) as response:
-        return response.read(65536)
+    with opener.open(request, timeout=timeout) as response:
+        return response.read(262144)
 
 def onvif_device_id(cam, ip):
     """Tenta ler a série ONVIF da câmera; devolve '' se não acessível.
@@ -670,6 +678,219 @@ def onvif_device_id(cam, ip):
             if device_id:
                 return device_id
     return ""
+
+# --------------------------------------------------------------------------
+# ONVIF PTZ e áudio de saída (v1.3.1, para o APK)
+#
+# Nem toda Yoosee aceita PTZ/áudio pelo ONVIF com as credenciais da
+# Conexão NVR. Por isso a resposta é sempre honesta: supported só vira
+# True quando a câmera respondeu de verdade (perfil + comando aceito,
+# ou saída de áudio anunciada). Senha nunca vai para log nem resposta.
+# --------------------------------------------------------------------------
+ONVIF_PORTS = (80, 8080, 8899, 5000)
+PTZ_DIRECTIONS = {           # (x, y) do PanTilt, velocidade moderada
+    "left": (-0.5, 0.0),
+    "right": (0.5, 0.0),
+    "up": (0.0, 0.5),
+    "down": (0.0, -0.5),
+}
+_PTZ_NS = "http://www.onvif.org/ver20/ptz/wsdl"
+_MEDIA_NS = "http://www.onvif.org/ver10/media/wsdl"
+_SCHEMA_NS = "http://www.onvif.org/ver10/schema"
+
+def _onvif_text(xml_bytes):
+    if isinstance(xml_bytes, bytes):
+        return xml_bytes.decode("utf-8", "replace")
+    return str(xml_bytes or "")
+
+def _onvif_is_fault(xml_bytes):
+    text = _onvif_text(xml_bytes)
+    return bool(re.search(r"<(?:\w+:)?Fault[\s>]", text))
+
+def _onvif_profile_token(xml_bytes):
+    """Token do primeiro perfil ONVIF, ou '' (fault/sem perfil)."""
+    text = _onvif_text(xml_bytes)
+    if _onvif_is_fault(text):
+        return ""
+    m = re.search(r"<(?:\w+:)?Profiles?\b[^>]*\btoken\s*=\s*\"([^\"]+)\"",
+                  text)
+    return m.group(1) if m else ""
+
+def _onvif_call(requester, url, username, password, use_auth, body_xml):
+    """Chama o transporte ONVIF; devolve bytes ou None em qualquer falha
+    (sem logar exceção, que poderia trazer detalhes da conexão)."""
+    try:
+        return requester(url, username, password, use_auth, body_xml)
+    except Exception:
+        return None
+
+def _onvif_endpoint(cam, requester=None, port_checker=None):
+    """Acha (porta, use_auth, token) de um perfil ONVIF da câmera.
+
+    Tenta as portas candidatas (só as abertas) e os caminhos
+    /onvif/device_service e /onvif/ptz_service para o GetProfiles,
+    com e sem WS-Security, como já fazia a leitura da série.
+    Devolve None se nada responder com um perfil."""
+    host = (cam.get("host") or "").strip()
+    if _ipv4(host) is None:
+        return None
+    requester = requester or _onvif_request
+    port_checker = port_checker or _port_open
+    username = cam.get("username") or "admin"
+    password = decrypt_text(cam.get("password_enc") or "")
+    body = '<GetProfiles xmlns="%s"/>' % _MEDIA_NS
+    for port in ONVIF_PORTS:
+        try:
+            if not port_checker(host, port, timeout=0.3):
+                continue
+        except Exception:
+            continue
+        for path in ("/onvif/device_service", "/onvif/ptz_service"):
+            url = "http://%s:%d%s" % (host, port, path)
+            for use_auth in (True, False):
+                token = _onvif_profile_token(_onvif_call(
+                    requester, url, username, password, use_auth, body))
+                if token:
+                    return port, use_auth, token
+    return None
+
+def _ptz_command(cam, port, use_auth, body_xml, requester):
+    """Envia um comando PTZ (ptz_service, com device_service de reserva).
+    True só se a câmera responder sem Fault SOAP."""
+    host = (cam.get("host") or "").strip()
+    username = cam.get("username") or "admin"
+    password = decrypt_text(cam.get("password_enc") or "")
+    for path in ("/onvif/ptz_service", "/onvif/device_service"):
+        url = "http://%s:%d%s" % (host, port, path)
+        resp = _onvif_call(requester, url, username, password,
+                           use_auth, body_xml)
+        if resp is not None and not _onvif_is_fault(resp):
+            return True
+    return False
+
+def ptz_camera(cam, direction, requester=None, port_checker=None,
+               sleeper=None):
+    """Gira a câmera via ONVIF PTZ: ContinuousMove curto (~0,6 s) + Stop.
+    direction='stop' manda só o Stop. Nunca finge suporte."""
+    direction = str(direction or "").strip().lower()
+    if direction not in PTZ_DIRECTIONS and direction != "stop":
+        return {"ok": False, "supported": False,
+                "message": "Direção inválida: use left, right, up, down "
+                           "ou stop."}
+    if not cam or not (cam.get("host") or "").strip():
+        return {"ok": False, "supported": False,
+                "message": "Esta câmera ainda não foi cadastrada, então "
+                           "não dá para girar."}
+    requester = requester or _onvif_request
+    sleeper = sleeper or time.sleep
+    found = _onvif_endpoint(cam, requester, port_checker)
+    if not found:
+        return {"ok": False, "supported": False,
+                "message": "Esta câmera não aceitou girar pelo ONVIF "
+                           "(não respondeu ao controle de giro). Se ela "
+                           "gira no app Yoosee, continue girando por lá."}
+    port, use_auth, token = found
+    token_xml = _xml_escape(token, {'"': "&quot;"})
+    stop_body = ('<Stop xmlns="%s"><ProfileToken>%s</ProfileToken>'
+                 "<PanTilt>true</PanTilt><Zoom>true</Zoom></Stop>"
+                 % (_PTZ_NS, token_xml))
+    if direction == "stop":
+        if _ptz_command(cam, port, use_auth, stop_body, requester):
+            return {"ok": True, "supported": True,
+                    "message": "Comando de parar enviado para a câmera."}
+        return {"ok": False, "supported": False,
+                "message": "Esta câmera não aceitou girar pelo ONVIF "
+                           "(recusou o comando de parar)."}
+    x, y = PTZ_DIRECTIONS[direction]
+    move_body = ('<ContinuousMove xmlns="%s"><ProfileToken>%s</ProfileToken>'
+                 '<Velocity><PanTilt xmlns="%s" x="%.2f" y="%.2f"/>'
+                 "</Velocity></ContinuousMove>"
+                 % (_PTZ_NS, token_xml, _SCHEMA_NS, x, y))
+    if not _ptz_command(cam, port, use_auth, move_body, requester):
+        return {"ok": False, "supported": False,
+                "message": "Esta câmera não aceitou girar pelo ONVIF "
+                           "(recusou o comando de giro). Se ela gira no "
+                           "app Yoosee, continue girando por lá."}
+    sleeper(0.6)
+    # Stop é a rede de segurança para a câmera não girar sem parar;
+    # se ele falhar, avisamos em vez de esconder.
+    stopped = _ptz_command(cam, port, use_auth, stop_body, requester)
+    log("Câmera %d: giro ONVIF (%s) aceito" % (cam.get("id") or 0, direction))
+    if not stopped:
+        return {"ok": True, "supported": True,
+                "message": "A câmera aceitou girar, mas não confirmou o "
+                           "comando de parar. Se ela continuar girando, "
+                           "toque em parar ou confira no app Yoosee."}
+    return {"ok": True, "supported": True,
+            "message": "A câmera aceitou o comando de girar."}
+
+def talk_test_camera(cam, requester=None, port_checker=None):
+    """Verifica se a câmera anuncia saída de áudio (falar de volta) via
+    ONVIF. Não envia áudio nenhum e não finge sucesso: sem confirmação,
+    supported=False."""
+    if not cam or not (cam.get("host") or "").strip():
+        return {"ok": False, "supported": False,
+                "message": "Esta câmera ainda não foi cadastrada, então "
+                           "falar por ela não está disponível."}
+    host = (cam.get("host") or "").strip()
+    if _ipv4(host) is None:
+        return {"ok": False, "supported": False,
+                "message": "Não deu para confirmar áudio de saída nesta "
+                           "câmera, então falar por ela não está "
+                           "disponível/testado."}
+    requester = requester or _onvif_request
+    port_checker = port_checker or _port_open
+    username = cam.get("username") or "admin"
+    password = decrypt_text(cam.get("password_enc") or "")
+    queries = (
+        '<GetAudioOutputs xmlns="%s"/>' % _MEDIA_NS,
+        '<GetProfiles xmlns="%s"/>' % _MEDIA_NS,
+    )
+    for port in ONVIF_PORTS:
+        try:
+            if not port_checker(host, port, timeout=0.3):
+                continue
+        except Exception:
+            continue
+        for path in ("/onvif/device_service", "/onvif/ptz_service"):
+            url = "http://%s:%d%s" % (host, port, path)
+            for use_auth in (True, False):
+                saw_valid = False
+                for body in queries:
+                    resp = _onvif_call(requester, url, username, password,
+                                       use_auth, body)
+                    if resp is None or _onvif_is_fault(resp):
+                        continue
+                    text = _onvif_text(resp)
+                    if ("GetAudioOutputsResponse" in text
+                            or "GetProfilesResponse" in text):
+                        saw_valid = True
+                    # Saída de áudio anunciada de verdade: elemento
+                    # AudioOutputs com token, ou perfil com
+                    # AudioOutputConfiguration. Só microfone
+                    # (AudioEncoder/AudioSource) não conta como falar.
+                    if (re.search(r"<(?:\w+:)?AudioOutputs\b[^>]*\btoken\s*=",
+                                  text)
+                            or re.search(r"<(?:\w+:)?AudioOutputConfiguration\b",
+                                         text)):
+                        return {"ok": True, "supported": True,
+                                "message": "A câmera anuncia saída de "
+                                           "áudio pelo ONVIF, mas falar "
+                                           "por ela ainda não foi testado "
+                                           "nesta câmera."}
+                if saw_valid:
+                    # A câmera respondeu ONVIF neste endereço, mas não
+                    # anunciou saída de áudio: resposta conclusiva o
+                    # bastante, sem varrer o resto à toa.
+                    return {"ok": False, "supported": False,
+                            "message": "Não deu para confirmar áudio de "
+                                       "saída nesta câmera, então falar "
+                                       "por ela não está "
+                                       "disponível/testado."}
+    return {"ok": False, "supported": False,
+            "message": "Não deu para confirmar áudio de saída nesta "
+                       "câmera, então falar por ela não está "
+                       "disponível/testado."}
 
 def _set_ip_notice(cam_id, notice, updated_at=None):
     with _db_lock, db() as c:
@@ -1086,6 +1307,208 @@ def rclone_run(args, timeout=600):
     return subprocess.run([RCLONE] + args, timeout=timeout, env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
+# --- Assistente fácil de conexão (v1.3) -----------------------------------
+# Diego cria a própria chave no Google Cloud uma vez (a chave compartilhada
+# do rclone bateu o limite de login do Google) e cola ID + chave secreta
+# SÓ aqui no painel. O painel gera o link de autorização, Diego autoriza
+# na tela do Google, cola de volta o endereço da página final (que dá erro
+# de conexão, como esperado) e o painel troca o código pelo token e grava
+# o rclone.conf sozinho. Segredo, código e token nunca vão para log nem
+# voltam para a interface.
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_REDIRECT_URI = "http://127.0.0.1:53682/"
+GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
+_oauth_pending = {"state": "", "expires": 0.0}
+_oauth_lock = threading.Lock()
+
+def _clean_credential(value):
+    # Remove espaços/quebras que vêm junto ao copiar e colar.
+    return re.sub(r"\s+", "", str(value or ""))
+
+def validate_client_credentials(client_id, client_secret):
+    """Valida ID/chave colados; devolve (id, segredo) limpos ou ValueError
+    com mensagem amigável em português (sem mostrar os valores)."""
+    cid = _clean_credential(client_id)
+    secret = _clean_credential(client_secret)
+    if not cid:
+        raise ValueError("Cole o ID do cliente (o código comprido que "
+                         "termina em .apps.googleusercontent.com).")
+    if not secret:
+        raise ValueError("Cole a chave secreta do cliente (ela aparece "
+                         "junto do ID quando você cria a credencial).")
+    if cid.startswith("GOCSPX-") or secret.endswith(
+            ".apps.googleusercontent.com"):
+        raise ValueError("Parece que o ID e a chave secreta estão "
+                         "trocados: o ID é o código comprido que termina "
+                         "em .apps.googleusercontent.com e a chave secreta "
+                         "costuma começar com GOCSPX-.")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+\.apps\.googleusercontent\.com",
+                        cid):
+        raise ValueError("O ID do cliente não parece completo: ele é um "
+                         "código comprido que termina em "
+                         ".apps.googleusercontent.com. Copie ele inteiro "
+                         "da página Credenciais do Google Cloud e cole de "
+                         "novo, sem cortar o começo nem o fim.")
+    if len(secret) < 10:
+        raise ValueError("A chave secreta parece incompleta. Copie ela "
+                         "inteira da página Credenciais e cole de novo.")
+    return cid, secret
+
+def build_google_auth_url(client_id, state):
+    params = {
+        "client_id": client_id,
+        "redirect_uri": GOOGLE_REDIRECT_URI,
+        "response_type": "code",
+        "scope": GOOGLE_DRIVE_SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    }
+    return GOOGLE_AUTH_URL + "?" + urllib.parse.urlencode(params)
+
+def translate_google_error(error):
+    messages = {
+        "invalid_client": "O Google não reconheceu a chave (erro "
+                          "invalid_client). Confira se o ID do cliente foi "
+                          "copiado inteiro da página Credenciais — ele "
+                          "termina em .apps.googleusercontent.com — e se a "
+                          "chave secreta é a do mesmo cliente. Depois "
+                          "autorize de novo.",
+        "unauthorized_client": "O Google recusou esta chave. Confira se a "
+                               "credencial criada é do tipo App para "
+                               "computador (Desktop) e autorize de novo.",
+        "redirect_uri_mismatch": "A credencial criada não é do tipo certo. "
+                                 "Crie uma nova credencial do tipo App "
+                                 "para computador (Desktop) e use o ID e a "
+                                 "chave dela.",
+        "access_denied": "A autorização foi cancelada na tela do Google. "
+                         "Toque em Autorizar no Google e permita o acesso "
+                         "para conectar.",
+        "invalid_grant": "O código de autorização expirou ou já foi usado. "
+                         "Toque em Autorizar no Google, autorize de novo e "
+                         "cole o endereço novo logo em seguida.",
+        "invalid_request": "O Google achou o pedido incompleto. Autorize "
+                           "de novo e cole o endereço inteiro da página "
+                           "final.",
+        "org_internal": "A conta usada não pode autorizar este app. Entre "
+                        "com a sua conta pessoal do Google e autorize de "
+                        "novo.",
+    }
+    return messages.get(str(error or ""), "O Google recusou a conexão "
+                        "(erro %s). Confira a chave colada e autorize de "
+                        "novo." % (str(error or "desconhecido")[:40]))
+
+def extract_oauth_return(text):
+    """Extrai (code, state) do endereço colado da página final do Google
+    ou de um código colado sozinho. ValueError com mensagem amigável."""
+    raw = str(text or "").strip()
+    if not raw:
+        raise ValueError("Cole aqui o endereço inteiro da página final do "
+                         "Google (a que dá erro de conexão depois de "
+                         "autorizar).")
+    params = {}
+    if "://" in raw or "code=" in raw or "error=" in raw:
+        parsed = urllib.parse.urlparse(raw)
+        for source in (parsed.query, parsed.fragment):
+            for key, values in urllib.parse.parse_qs(source).items():
+                if values:
+                    params[key] = values[0]
+        if not params and "=" in raw:
+            for key, values in urllib.parse.parse_qs(
+                    raw.split("?", 1)[-1]).items():
+                if values:
+                    params[key] = values[0]
+    if params.get("error"):
+        raise ValueError(translate_google_error(params["error"]))
+    code = (params.get("code") or "").strip()
+    if not code:
+        # Código colado sozinho (sem endereço): aceita se parecer um código.
+        if re.fullmatch(r"[A-Za-z0-9._\-/]{10,}", raw):
+            return raw, ""
+        raise ValueError("Não achei o código de autorização nesse texto. "
+                         "Depois de autorizar, a página final dá erro de "
+                         "conexão — copie o endereço inteiro dela, lá da "
+                         "barra do navegador, e cole aqui.")
+    return code, (params.get("state") or "").strip()
+
+def exchange_code_for_token(client_id, client_secret, code):
+    """Troca o código pelo token no Google. Nunca loga segredo/código."""
+    token_url = os.environ.get("GOOGLE_OAUTH_TOKEN_URL",
+                               "https://oauth2.googleapis.com/token")
+    body = urllib.parse.urlencode({
+        "code": code,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": GOOGLE_REDIRECT_URI,
+        "grant_type": "authorization_code",
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        token_url, data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as resp:
+            token = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        error = ""
+        try:
+            error = json.loads(exc.read().decode("utf-8")).get("error", "")
+        except Exception:
+            pass
+        raise ValueError(translate_google_error(error))
+    except Exception:
+        raise ValueError("Não consegui falar com o Google para concluir a "
+                         "conexão. Confira a internet do Umbrel e tente "
+                         "autorizar de novo.")
+    if not token.get("refresh_token"):
+        raise ValueError("O Google não devolveu a permissão permanente. "
+                         "Toque em Autorizar no Google e autorize de novo, "
+                         "permitindo o acesso.")
+    return token
+
+def write_rclone_conf(client_id, client_secret, token, remote="gdrive"):
+    """Grava a seção do remote no rclone.conf (600), preservando outras
+    seções que já existam. Nunca loga os valores."""
+    remote = re.sub(r"[^A-Za-z0-9_-]", "", str(remote or "")) or "gdrive"
+    expires_in = int(token.get("expires_in") or 3600)
+    expiry = (datetime.now(timezone.utc)
+              + timedelta(seconds=expires_in)).strftime(
+                  "%Y-%m-%dT%H:%M:%S.000000000Z")
+    token_json = json.dumps({
+        "access_token": token.get("access_token", ""),
+        "token_type": token.get("token_type", "Bearer"),
+        "refresh_token": token.get("refresh_token", ""),
+        "expiry": expiry,
+    }, separators=(",", ":"))
+    section = ("[%s]\n"
+               "type = drive\n"
+               "client_id = %s\n"
+               "client_secret = %s\n"
+               "scope = drive\n"
+               "token = %s\n" % (remote, client_id, client_secret,
+                                  token_json))
+    existing = ""
+    if os.path.exists(RCLONE_CONF):
+        with open(RCLONE_CONF) as f:
+            existing = f.read()
+    # Remove a seção antiga do mesmo remote, mantendo as outras.
+    kept, skipping = [], False
+    for line in existing.splitlines():
+        header = re.match(r"^\s*\[([^\]]+)\]\s*$", line)
+        if header:
+            skipping = header.group(1).strip() == remote
+        if not skipping:
+            kept.append(line)
+    content = "\n".join(kept).strip()
+    content = (content + "\n\n" if content else "") + section
+    tmp_path = RCLONE_CONF + ".tmp"
+    with open(tmp_path, "w") as f:
+        f.write(content)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, RCLONE_CONF)
+    os.chmod(RCLONE_CONF, 0o600)
+    log("Drive: conta conectada pelo assistente do painel")
+    return remote
+
 def drive_destination(settings, cam_id, filename, when=None):
     when = when or datetime.now()
     cam = get_camera(cam_id) or {}
@@ -1183,8 +1606,94 @@ def drive_loop():
 # API + interface web
 # --------------------------------------------------------------------------
 _login_attempts = {}
-_live_count = {"n": 0}
+# Ao vivo (v1.3.1): grade do APK usa ?leve=1 (fps~4, largura ~320) e pode
+# abrir as 5 câmeras juntas. Limites para proteger o Umbrel: no máximo
+# 6 streams no total e no máximo 2 normais (fps8, 640) ao mesmo tempo.
+LIVE_MAX_TOTAL = 6
+LIVE_MAX_NORMAL = 2
+_live_count = {"n": 0, "normal": 0}   # "n" = total (compatível)
 _live_lock = threading.Lock()
+
+def live_filter(leve):
+    return "fps=4,scale=320:-2" if leve else "fps=8,scale=640:-2"
+
+def try_acquire_live(leve):
+    """Reserva uma vaga de ao vivo. Devolve (True, '') ou
+    (False, mensagem em português) quando o limite estoura."""
+    with _live_lock:
+        if _live_count["n"] >= LIVE_MAX_TOTAL:
+            return False, ("já há %d vídeos ao vivo abertos; feche um "
+                           "para abrir outro" % LIVE_MAX_TOTAL)
+        if not leve and _live_count["normal"] >= LIVE_MAX_NORMAL:
+            return False, ("já há %d vídeos ao vivo em qualidade normal "
+                           "abertos; feche um ou use a grade leve"
+                           % LIVE_MAX_NORMAL)
+        _live_count["n"] += 1
+        if not leve:
+            _live_count["normal"] += 1
+        return True, ""
+
+def release_live(leve):
+    with _live_lock:
+        _live_count["n"] = max(0, _live_count["n"] - 1)
+        if not leve:
+            _live_count["normal"] = max(0, _live_count["normal"] - 1)
+
+def _camera_probe_target(cam):
+    """(host, porta) da porta de vídeo para o probe rápido, ou None.
+    Arquivo local (teste) devolve ('', 0) e conta como online se existir."""
+    host = (cam.get("host") or "").strip()
+    if not host:
+        return None
+    if host.startswith("/"):
+        return ("", 0) if os.path.exists(host) else None
+    if host.startswith(("rtsp://", "rtsps://")):
+        parsed = urllib.parse.urlparse(host)
+        if not parsed.hostname:
+            return None
+        return parsed.hostname, int(parsed.port or 554)
+    return host, int(cam.get("port") or 554)
+
+def status_extra(cameras, probe=None):
+    """Campos extras do /api/status (v1.3.1), sem mexer nos atuais.
+    Probe rápido (~0,35 s, em paralelo) da porta de vídeo; câmera não
+    configurada = False. probe(host, porta, timeout) é injetável p/ teste."""
+    probe = probe or _port_open
+    targets = {str(c["id"]): _camera_probe_target(c) for c in cameras}
+
+    def check(target):
+        if target is None:
+            return False
+        host, port = target
+        if not host:
+            return True          # arquivo local existente (teste)
+        try:
+            return bool(probe(host, port, timeout=0.35))
+        except Exception:
+            return False
+
+    ids = list(targets)
+    if ids:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(5, len(ids))) as pool:
+            online = dict(zip(ids, pool.map(
+                lambda cam_id: check(targets[cam_id]), ids)))
+    else:
+        online = {}
+    recordings_count = 0
+    for base in ("recordings", "events"):
+        for _dirpath, _dirs, names in os.walk(os.path.join(DATA_DIR, base)):
+            recordings_count += sum(1 for n in names if n.endswith(".mp4"))
+    with db() as c:
+        events_count = c.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    return {
+        "cameras_online": {str(c["id"]): bool(online.get(str(c["id"])))
+                           for c in cameras},
+        "cameras_configured": sum(
+            1 for c in cameras if (c.get("host") or "").strip()),
+        "recordings_count": int(recordings_count),
+        "events_count": int(events_count),
+    }
 
 def list_recordings():
     items = []
@@ -1284,7 +1793,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             cameras = get_cameras()
             settings = get_settings()
-            self.send_json({
+            payload = {
                 "version": APP_VERSION,
                 "opencv": HAS_CV2,
                 "rclone_configured": rclone_configured(),
@@ -1294,7 +1803,9 @@ class Handler(BaseHTTPRequestHandler):
                     "rec24": workers.running(c["id"], "rec24"),
                     "buffer": workers.running(c["id"], "buffer"),
                 } for c in cameras},
-            })
+            }
+            payload.update(status_extra(cameras))
+            self.send_json(payload)
             return
         if path == "/api/auth/state":
             self.send_json({"setup_needed": panel_password_hash() is None,
@@ -1360,7 +1871,9 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             if not self.require_auth():
                 return
-            self.stream_live(int(m.group(1)))
+            leve = urllib.parse.parse_qs(parsed.query).get(
+                "leve", [""])[0].strip().lower() in ("1", "true", "sim")
+            self.stream_live(int(m.group(1)), leve=leve)
             return
         if path == "/api/file":
             if not self.require_auth():
@@ -1384,19 +1897,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json({"error": "não encontrado"}, 404)
 
-    def stream_live(self, cam_id):
+    def stream_live(self, cam_id, leve=False):
         cam = get_camera(cam_id)
         if not cam or not (cam.get("host") or "").strip():
             self.send_json({"error": "câmera não cadastrada"}, 400)
             return
-        with _live_lock:
-            if _live_count["n"] >= 2:
-                self.send_json({"error": "já há 2 vídeos ao vivo abertos; feche um para abrir outro"}, 429)
-                return
-            _live_count["n"] += 1
+        ok, error = try_acquire_live(leve)
+        if not ok:
+            self.send_json({"error": error}, 429)
+            return
         cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin"]
         cmd += ffmpeg_input_args(cam, "record")
-        cmd += ["-an", "-vf", "fps=8,scale=640:-2", "-q:v", "6",
+        cmd += ["-an", "-vf", live_filter(leve),
+                "-q:v", "8" if leve else "6",
                 "-f", "mpjpeg", "-boundary_tag", "frame", "-"]
         proc = None
         try:
@@ -1425,8 +1938,7 @@ class Handler(BaseHTTPRequestHandler):
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-            with _live_lock:
-                _live_count["n"] -= 1
+            release_live(leve)
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -1519,6 +2031,28 @@ class Handler(BaseHTTPRequestHandler):
                             "message": "Procurando a câmera na rede. "
                                        "Aguarde um pouco e atualize a página."})
             return
+        m = re.match(r"^/api/cameras/(\d+)/ptz$", path)
+        if m:
+            cam = get_camera(int(m.group(1)))
+            if not cam:
+                self.send_json({"ok": False, "supported": False,
+                                "message": "Câmera não encontrada."}, 404)
+                return
+            direction = str((data or {}).get("direction") or "")
+            result = ptz_camera(cam, direction)
+            invalid = direction.strip().lower() not in (
+                list(PTZ_DIRECTIONS) + ["stop"])
+            self.send_json(result, 400 if invalid else 200)
+            return
+        m = re.match(r"^/api/cameras/(\d+)/talk-test$", path)
+        if m:
+            cam = get_camera(int(m.group(1)))
+            if not cam:
+                self.send_json({"ok": False, "supported": False,
+                                "message": "Câmera não encontrada."}, 404)
+                return
+            self.send_json(talk_test_camera(cam))
+            return
         if path == "/api/settings":
             save_settings(data)
             self.send_json(get_settings())
@@ -1554,6 +2088,49 @@ class Handler(BaseHTTPRequestHandler):
                 f.write(content + "\n")
             os.chmod(RCLONE_CONF, 0o600)
             self.send_json({"ok": True})
+            return
+        if path == "/api/drive/oauth/start":
+            try:
+                cid, _secret = validate_client_credentials(
+                    data.get("client_id"), data.get("client_secret"))
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            state = secrets.token_urlsafe(24)
+            with _oauth_lock:
+                _oauth_pending["state"] = state
+                _oauth_pending["expires"] = time.time() + 900
+            self.send_json({"ok": True,
+                            "auth_url": build_google_auth_url(cid, state)})
+            return
+        if path == "/api/drive/oauth/finish":
+            try:
+                cid, secret = validate_client_credentials(
+                    data.get("client_id"), data.get("client_secret"))
+                code, state = extract_oauth_return(data.get("return_url"))
+                with _oauth_lock:
+                    expected = _oauth_pending["state"]
+                    expires = _oauth_pending["expires"]
+                if state and (not expected or state != expected
+                              or time.time() > expires):
+                    raise ValueError(
+                        "Esse endereço é de uma autorização antiga. Toque "
+                        "em Autorizar no Google, autorize de novo e cole o "
+                        "endereço novo logo em seguida.")
+                token = exchange_code_for_token(cid, secret, code)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            remote = write_rclone_conf(
+                cid, secret, token,
+                get_settings().get("drive_remote") or "gdrive")
+            with _oauth_lock:
+                _oauth_pending["state"] = ""
+                _oauth_pending["expires"] = 0.0
+            self.send_json({"ok": True, "remote": remote, "message":
+                            "Google Drive conectado ✅ Agora ligue o envio "
+                            "aqui em cima (se quiser) e toque em Testar "
+                            "conexão."})
             return
         if path == "/api/drive/test":
             settings = get_settings()
@@ -1656,15 +2233,35 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 
 <section id="tab-drive" style="display:none">
 <h2>Google Drive</h2>
-<div class="banner">O envio é feito pelo Umbrel, em segundo plano. Padrão: <b>só alertas de pessoa</b>. Para conectar sua conta sem passar senha para ninguém, gere a configuração do <b>rclone</b> no seu computador (passo a passo na aba Ajuda) e cole o conteúdo aqui. A configuração fica só neste Umbrel.</div>
+<div class="banner">O envio é feito pelo Umbrel, em segundo plano. Padrão: <b>só alertas de pessoa</b>. A configuração fica só neste Umbrel — nunca envie sua senha ou chave do Google no chat nem para ninguém.</div>
 <div class="card" id="driveCard"></div>
 <div class="card">
-<label>Conteúdo do arquivo rclone.conf</label>
-<textarea id="rcloneConf" rows="6" placeholder="[gdrive]&#10;type = drive&#10;..."></textarea>
-<p><button class="act" onclick="saveRclone()">Salvar configuração</button>
+<h3>Conectar sua conta — assistente fácil</h3>
+<p id="driveState"><b>Estado:</b> conferindo…</p>
+<p>São 4 passos no site do Google, <b>uma única vez</b>. Faça um de cada vez, sem pressa. Em cada página, confira no topo se o projeto selecionado é o <b>cameras-diego</b>.</p>
+<ol>
+<li><b>Criar o projeto:</b> abra <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">esta página do Google</a>, escreva o nome <b>cameras-diego</b> e clique em <b>Criar</b>. Se já criou, pule este passo.</li>
+<li><b>Ligar o Drive:</b> abra <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">a página da Google Drive API</a> e clique em <b>Ativar</b> (se já estiver ativada, pule).</li>
+<li><b>Tela de consentimento:</b> abra <a href="https://console.cloud.google.com/apis/credentials/consent" target="_blank" rel="noopener">esta página</a>, escolha <b>Externo</b>, nome do app <b>Cameras do Diego</b>, seu e-mail nos dois campos de e-mail, salve até o fim, adicione seu e-mail em <b>Usuários de teste</b> e clique em <b>Publicar app</b> (isso evita autorizar de novo toda semana).</li>
+<li><b>Criar a chave:</b> abra <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">a página Credenciais</a> → <b>Criar credenciais → ID do cliente OAuth</b> → tipo <b>App para computador</b> → <b>Criar</b>. Vão aparecer um <b>ID do cliente</b> e uma <b>chave secreta</b>: copie os dois e cole aqui embaixo.</li>
+</ol>
+<label>ID do cliente (código comprido, termina em .apps.googleusercontent.com)</label>
+<input id="oauthClientId" autocomplete="off" placeholder="123456789-abc....apps.googleusercontent.com">
+<label>Chave secreta (costuma começar com GOCSPX-)</label>
+<input id="oauthClientSecret" type="password" autocomplete="off" placeholder="GOCSPX-...">
+<p><button class="act" onclick="startDriveOAuth()">Autorizar no Google</button></p>
+<p>Vai abrir a tela do Google em outra aba: entre na sua conta e permita o acesso. Se aparecer “o Google não verificou este app”, clique em <b>Avançado → Acessar Cameras do Diego</b> — é o seu próprio app. No final, a página vai dar <b>erro de conexão</b>: isso é esperado e está tudo certo. Copie o <b>endereço inteiro</b> da barra do navegador dessa página final e cole aqui:</p>
+<label>Endereço da página final do Google</label>
+<input id="oauthReturn" autocomplete="off" placeholder="http://127.0.0.1:53682/?state=...&amp;code=...">
+<p><button class="act" onclick="finishDriveOAuth()">Concluir conexão</button>
 <button class="act alt" onclick="testDrive()">Testar conexão</button>
 <button class="act alt" onclick="retryDrive()">Reenviar pendentes</button></p>
 <p id="driveMsg"></p>
+<details><summary><b>Opção avançada: colar rclone.conf pronto</b></summary>
+<label>Conteúdo do arquivo rclone.conf</label>
+<textarea id="rcloneConf" rows="6" placeholder="[gdrive]&#10;type = drive&#10;..."></textarea>
+<p><button class="act alt" onclick="saveRclone()">Salvar configuração</button></p>
+</details>
 </div>
 </section>
 
@@ -1683,14 +2280,8 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <p>Você não precisa reservar IP no roteador. Com a opção <b>Achar câmera sozinho se o IP mudar</b> ligada (em Configurações), quando uma câmera para de responder o app procura ela de novo na rede de casa, confirma a identidade com a senha e o caminho cadastrados — e, quando a câmera permite, pelo número de série dela — e atualiza o IP sozinho, avisando no cartão da câmera. A procura é leve, no máximo uma vez a cada intervalo configurado. Se duas câmeras aceitarem a <b>mesma senha</b> e não der para distinguir, o app <b>não troca o IP às cegas</b>: ele avisa no painel para você confirmar. Para evitar essa dúvida, use uma senha da Conexão NVR diferente em cada câmera.</p>
 <h3>Como a detecção funciona (e o limite dela)</h3>
 <p>Para caber na memória do Umbrel, o app analisa o vídeo leve em poucos quadros por segundo. Primeiro ele percebe <b>movimento</b>; só então confere se é uma <b>pessoa</b> (OpenCV HOG). Movimento de carro, animal ou sombra não vira alerta de pessoa, mas a detecção pode falhar com pessoa longe, de costas, parcialmente escondida ou à noite. Ajuste sensibilidade e área por câmera e teste passando na frente da câmera.</p>
-<h3>Conectar o Google Drive (rclone)</h3>
-<ol>
-<li>No seu computador, instale o rclone (rclone.org/downloads).</li>
-<li>Abra o terminal e rode: <code>rclone config</code></li>
-<li>Crie um remote chamado <b>gdrive</b>, tipo <b>drive</b> (Google Drive), e autorize na tela do próprio Google que abrir no navegador.</li>
-<li>Depois, rode <code>rclone config file</code> para ver onde ficou o arquivo <b>rclone.conf</b>, abra esse arquivo, copie todo o conteúdo e cole na aba Google Drive aqui do painel.</li>
-<li>Toque em <b>Testar conexão</b>. Nunca envie sua senha do Google no chat nem para ninguém.</li>
-</ol>
+<h3>Conectar o Google Drive</h3>
+<p>Use o <b>assistente fácil</b> na aba <b>Google Drive</b>: ele mostra 4 passos com links diretos para criar sua chave gratuita no Google Cloud (uma única vez), você cola o ID e a chave secreta só no painel, autoriza na tela do Google e cola de volta o endereço da página final. Não precisa instalar nada no computador nem usar terminal. A chave compartilhada antiga do rclone bateu o limite de login do Google, por isso a chave precisa ser sua. Nunca envie senha, chave ou código no chat nem para ninguém.</p>
 <h3>Segurança</h3>
 <p>Use este painel só na rede de casa ou pelo Tailscale. Não abra portas do roteador para ele nem para as câmeras.</p>
 </div>
@@ -1914,6 +2505,25 @@ async function saveDriveSettings(){
   $('driveMsg').textContent='Opções salvas ✅';
 }
 async function cleanup(){await api('/api/cleanup',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});alert('Limpeza feita.');}
+async function startDriveOAuth(){
+  try{
+    const r=await api('/api/drive/oauth/start',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({client_id:$('oauthClientId').value,client_secret:$('oauthClientSecret').value})});
+    const win=window.open(r.auth_url,'_blank');
+    $('driveMsg').innerHTML=win
+      ?'Abri a tela do Google em outra aba. Autorize lá, copie o endereço inteiro da página final (a do erro de conexão) e cole aqui embaixo.'
+      :'O navegador bloqueou a nova aba. <a href="'+r.auth_url+'" target="_blank" rel="noopener">Toque aqui para autorizar no Google</a>, depois cole o endereço da página final aqui embaixo.';
+  }catch(e){$('driveMsg').textContent=e.message;}
+}
+async function finishDriveOAuth(){
+  try{
+    const r=await api('/api/drive/oauth/finish',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({client_id:$('oauthClientId').value,client_secret:$('oauthClientSecret').value,
+        return_url:$('oauthReturn').value})});
+    $('oauthClientSecret').value='';$('oauthReturn').value='';
+    $('driveMsg').textContent=r.message;loadStatus();
+  }catch(e){$('driveMsg').textContent=e.message;}
+}
 async function saveRclone(){
   try{await api('/api/drive/config',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({rclone_conf:$('rcloneConf').value})});
@@ -1931,6 +2541,9 @@ async function retryDrive(){
 async function loadStatus(){
   const st=await api('/api/status');
   $('statusLine').textContent=`v${st.version} • Gravações ${st.disk.recordings_gb}/${st.disk.limit_gb} GB • Drive ${st.rclone_configured?'configurado':'não configurado'}${st.disk.warning?' • ⚠ espaço acabando':''}`;
+  $('driveState').innerHTML=st.rclone_configured
+    ?'<b>Estado:</b> Google Drive conectado ✅ (ligue ou desligue o envio aqui em cima, do seu jeito)'
+    :'<b>Estado:</b> ainda não conectado — siga os 4 passos aqui embaixo.';
   const e=st.estimate;
   $('estimate').innerHTML=`Com as opções atuais: <b>${e.total_gb_day} GB/dia</b>
     (24h: ${e.continuous_gb_day} • eventos: ${e.events_gb_day}).
