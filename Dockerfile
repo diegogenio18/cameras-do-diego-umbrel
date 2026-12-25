@@ -10,7 +10,17 @@ COPY app/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY app/server.py /app/server.py
 # Modelo SSD MobileNet COCO (pessoa/carro/animal); ver app/models/README-MODELO.md
-COPY app/models /app/models
+# O .pb (29 MB) NÃO fica no repositório (upload web do GitHub recusa >25 MB):
+# baixa na build da fonte oficial e confere o SHA-256 registrado no README.
+COPY app/models/ssd_mobilenet_v1_coco.pbtxt /app/models/ssd_mobilenet_v1_coco.pbtxt
+RUN mkdir -p /app/models \
+ && curl -fsSL http://download.tensorflow.org/models/object_detection/ssd_mobilenet_v1_coco_2018_01_28.tar.gz \
+    | tar --no-same-owner -xz -C /tmp ssd_mobilenet_v1_coco_2018_01_28/frozen_inference_graph.pb \
+ && mv /tmp/ssd_mobilenet_v1_coco_2018_01_28/frozen_inference_graph.pb \
+       /app/models/ssd_mobilenet_v1_coco_frozen_inference_graph.pb \
+ && echo "0cb4161a6310632814cd25afe11c261cff9a7d55487a813acd54772285b54850  /app/models/ssd_mobilenet_v1_coco_frozen_inference_graph.pb" \
+    | sha256sum -c - \
+ && rm -rf /tmp/ssd_mobilenet_v1_coco_2018_01_28
 
 RUN useradd --create-home --uid 1000 cameras \
  && mkdir -p /data && chown -R cameras:cameras /data /app
