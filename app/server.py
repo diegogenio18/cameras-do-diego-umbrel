@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Câmeras do Diego — app completo para o Umbrel (v1.4.0).
+"""Câmeras do Diego — app completo para o Umbrel (v1.4.1).
 
 Recebe as 5 câmeras Yoosee via RTSP (Conexão NVR), detecta pessoa, carro e
 animal de forma leve (movimento acorda a análise; SSD MobileNet v1 COCO no
 OpenCV DNN confirma, com HOG de reserva só para pessoa), grava eventos e/ou
 24 horas com ffmpeg sem recodificar, controla cota de espaço e envia clipes
 ao Google Drive via rclone quando configurado pelo próprio Diego.
+
+v1.4.1: painel instalável como app no Brave/Chrome (PWA: manifest, ícones,
+service worker só do esqueleto da página — nunca vídeo nem API autenticada),
+botão Instalar quando o navegador oferece, instruções honestas para rede
+local em http:// (que não é contexto seguro: sem instalação/notificação até
+liberar a origem na flag do Brave ou usar HTTPS do Tailscale), notificações
+do navegador com liga/desliga, tela larga aproveitada, ao vivo em tela cheia
+e botão Sair. Sessão continua de 30 dias.
 
 v1.4.0: detecção pessoa/carro/animal com liga/desliga e confiança mínima por
 câmera, tipo/rótulo/confiança/caixa em cada evento, foto do alerta com o
@@ -48,7 +56,7 @@ from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8765"))
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -2177,6 +2185,91 @@ def safe_data_path(rel):
         return None
     return path
 
+# --------------------------------------------------------------------------
+# PWA (app instalável no Brave/Chrome)
+# --------------------------------------------------------------------------
+# Em http:// na rede local o navegador NÃO trata a página como contexto
+# seguro: não oferece instalação, não registra o service worker e não
+# permite notificações. O manifest/SW abaixo funcionam assim que a origem
+# for segura (HTTPS do Tailscale ou flag do Brave liberando este endereço);
+# as instruções ficam na aba Ajuda do painel. O SW cacheia SÓ o esqueleto
+# da página e os ícones — nunca /api/ (autenticado), vídeo ou foto.
+PWA_MANIFEST = {
+    "name": "Câmeras do Diego",
+    "short_name": "Câmeras",
+    "description": "Suas câmeras de casa: ao vivo, alertas de pessoa, carro "
+                   "e animal, gravações e Google Drive.",
+    "lang": "pt-BR",
+    "id": "/",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "orientation": "any",
+    "background_color": "#fff8f0",
+    "theme_color": "#b71c1c",
+    "categories": ["utilities"],
+    "icons": [
+        {"src": "/icons/icon-192.png", "sizes": "192x192",
+         "type": "image/png", "purpose": "any"},
+        {"src": "/icons/icon-512.png", "sizes": "512x512",
+         "type": "image/png", "purpose": "any"},
+        {"src": "/icons/icon-maskable-512.png", "sizes": "512x512",
+         "type": "image/png", "purpose": "maskable"},
+    ],
+    "shortcuts": [
+        {"name": "Alertas", "url": "/#eventos",
+         "icons": [{"src": "/icons/icon-192.png", "sizes": "192x192"}]},
+        {"name": "Gravações", "url": "/#gravacoes",
+         "icons": [{"src": "/icons/icon-192.png", "sizes": "192x192"}]},
+    ],
+}
+
+SERVICE_WORKER_JS = r"""
+const CACHE = 'cameras-shell-v1.4.1';
+const SHELL = ['/', '/manifest.webmanifest', '/icons/icon-192.png',
+               '/icons/icon-512.png', '/icons/icon-maskable-512.png'];
+self.addEventListener('install', e => {
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL))
+    .then(() => self.skipWaiting()));
+});
+self.addEventListener('activate', e => {
+  e.waitUntil(caches.keys()
+    .then(keys => Promise.all(keys.filter(k => k !== CACHE)
+      .map(k => caches.delete(k))))
+    .then(() => self.clients.claim()));
+});
+self.addEventListener('fetch', e => {
+  const url = new URL(e.request.url);
+  // Nunca cachear API autenticada, vídeo ao vivo, fotos ou gravações.
+  if (e.request.method !== 'GET' || url.pathname.startsWith('/api/')) return;
+  if (e.request.mode === 'navigate') {
+    // Página: rede primeiro (painel sempre atual), cache só se cair.
+    e.respondWith(fetch(e.request).then(r => {
+      const copy = r.clone();
+      caches.open(CACHE).then(c => c.put('/', copy));
+      return r;
+    }).catch(() => caches.match('/')));
+    return;
+  }
+  if (SHELL.includes(url.pathname)) {
+    e.respondWith(caches.match(e.request)
+      .then(hit => hit || fetch(e.request)));
+  }
+});
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  e.waitUntil(clients.matchAll({type: 'window', includeUncontrolled: true})
+    .then(list => {
+      for (const c of list) { if ('focus' in c) return c.focus(); }
+      return clients.openWindow('/#eventos');
+    }));
+});
+"""
+
+ICONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
+PWA_ICONS = {"icon-192.png", "icon-512.png", "icon-maskable-512.png"}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -2230,6 +2323,45 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if path == "/manifest.webmanifest":
+            body = json.dumps(PWA_MANIFEST, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/sw.js":
+            body = SERVICE_WORKER_JS.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Service-Worker-Allowed", "/")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.startswith("/icons/") and path[7:] in PWA_ICONS:
+            try:
+                with open(os.path.join(ICONS_DIR, path[7:]), "rb") as f:
+                    body = f.read()
+            except OSError:
+                self.send_json({"error": "ícone não encontrado"}, 404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/favicon.ico":
+            self.send_response(302)
+            self.send_header("Location", "/icons/icon-192.png")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         if path == "/api/status":
             if not self.require_auth():
@@ -2529,6 +2661,11 @@ class Handler(BaseHTTPRequestHandler):
                 _login_attempts[ip] = attempts
                 self.send_json({"error": "senha incorreta"}, 401)
             return
+        if path == "/api/auth/logout":
+            self.send_json({"ok": True}, extra_headers={
+                "Set-Cookie": "cameras_session=; Path=/; HttpOnly; "
+                              "SameSite=Lax; Max-Age=0"})
+            return
         if not self.require_auth():
             return
         data = self.read_json()
@@ -2731,6 +2868,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#b71c1c">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Câmeras">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/icon-192.png">
 <title>Câmeras do Diego</title>
 <style>
 :root{--red:#b71c1c;--dark:#263238;--bg:#fff8f0;--teal:#00695c;--warn:#fff3e0}
@@ -2739,7 +2883,11 @@ header{background:var(--red);color:#fff;padding:14px 16px}header h1{margin:0;fon
 nav{display:flex;gap:6px;flex-wrap:wrap;padding:10px 12px;background:#fff;border-bottom:1px solid #ddd}
 nav button{border:0;border-radius:999px;padding:8px 14px;background:#eee;cursor:pointer;font-size:15px}
 nav button.on{background:var(--red);color:#fff}
-main{padding:14px;max-width:980px;margin:auto}
+main{padding:14px;max-width:1400px;margin:auto}
+@media(min-width:1100px){.grid{grid-template-columns:repeat(auto-fill,minmax(340px,1fr))}}
+header{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+header .hbtns button{border:1px solid #ffcdd2;background:transparent;color:#fff;border-radius:999px;padding:7px 13px;cursor:pointer;font-size:14px;margin-left:6px}
+#toast{position:fixed;right:14px;bottom:14px;background:var(--dark);color:#fff;border-radius:12px;padding:13px 16px;max-width:min(92vw,380px);display:none;z-index:20;box-shadow:0 6px 24px rgba(0,0,0,.35);cursor:pointer}
 .card{background:#fff;border:1px solid #e0e0e0;border-radius:14px;padding:14px;margin:10px 0}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
 .banner{background:var(--warn);border-radius:12px;padding:12px;margin:10px 0}
@@ -2769,7 +2917,8 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <p id="loginErr" style="color:var(--red)"></p>
 </div></div>
 
-<header><h1>📹 Câmeras do Diego</h1><small id="statusLine" style="color:#ffd9d9"></small></header>
+<header><div><h1>📹 Câmeras do Diego</h1><small id="statusLine" style="color:#ffd9d9"></small></div>
+<div class="hbtns"><button id="installBtn" onclick="installApp()">📲 Instalar app</button><button onclick="logout()">Sair</button></div></header>
 <nav>
 <button data-tab="cameras" class="on" onclick="tab('cameras')">Câmeras</button>
 <button data-tab="eventos" onclick="tab('eventos')">Alertas</button>
@@ -2842,6 +2991,23 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 
 <section id="tab-ajuda" style="display:none">
 <h2>Ajuda</h2>
+<div class="card" id="appCard">
+<h3>📲 Usar como app no Brave (janela própria, sem abas)</h3>
+<p id="pwaState">Conferindo o navegador…</p>
+<p><button class="act" id="installBtn2" onclick="installApp()">Instalar app</button></p>
+<p><b>Jeito rápido (funciona já):</b> no Brave, abra o menu <b>☰</b> (canto superior direito) → <b>Salvar e compartilhar</b> → procure <b>Instalar página como app…</b> (ou <b>Criar atalho…</b>). O app abre numa janela própria, sem abas nem barra de endereço, e fica no menu Iniciar/área de trabalho. A sessão dura 30 dias, então não pede senha toda hora.</p>
+<p><b>Por que o botão pode não instalar direto?</b> Este painel roda em <code>http://</code> na rede de casa, e o Brave só libera instalação completa e notificações em endereço “seguro” (HTTPS). Para liberar <b>só este endereço</b> no seu Brave:</p>
+<ol>
+<li>Abra <code>brave://flags/#unsafely-treat-insecure-origin-as-secure</code> numa aba nova.</li>
+<li>Na caixa de texto, cole: <code id="flagOrigins">http://10.0.0.81:8765,http://umbrel.local:8765,http://100.89.113.64:8765</code></li>
+<li>Mude a opção para <b>Enabled</b> e clique em <b>Relaunch</b> (o Brave reabre).</li>
+<li>Volte a este painel: o botão <b>Instalar app</b> passa a instalar de verdade, e as notificações abaixo são liberadas.</li>
+</ol>
+<p><small>Isso reduz a proteção do Brave apenas para esses três endereços da sua própria casa/Tailscale — não cole endereço de nenhum outro site ali. Alternativa futura, sem flag: ativar o HTTPS do Tailscale (<code>tailscale serve</code> no Umbrel) e abrir o painel pelo endereço <code>https://…ts.net</code>; aí instala direto, sem liberar nada.</small></p>
+<h3>🔔 Notificações de alerta neste computador</h3>
+<div class="switch"><span>Avisar aqui quando detectar pessoa, carro ou animal (com o app aberto)</span><input type="checkbox" id="notifyToggle" onchange="setNotify(this.checked)"></div>
+<p><small id="notifyState"></small></p>
+</div>
 <div class="card">
 <h3>Cadastrar uma câmera Yoosee</h3>
 <ol>
@@ -2864,7 +3030,8 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 </section>
 </main>
 
-<div id="live"><button class="act danger" onclick="closeLive()">Fechar ✕</button><img id="liveImg" alt="Ao vivo"></div>
+<div id="live"><button class="act" style="right:110px" onclick="liveFullscreen()">⛶ Tela cheia</button><button class="act danger" onclick="closeLive()">Fechar ✕</button><img id="liveImg" alt="Ao vivo"></div>
+<div id="toast" onclick="this.style.display='none';tab('eventos')"></div>
 
 <script>
 let cameras=[], settings={}, setupNeeded=false;
@@ -2893,7 +3060,7 @@ async function doLogin(){
   try{
     await api(setupNeeded?'/api/auth/setup':'/api/auth/login',
       {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pass})});
-    $('login').style.display='none'; loadAll();
+    $('login').style.display='none'; loadAll(); startNotifyPolling();
   }catch(e){$('loginErr').textContent=e.message;}
 }
 function tab(name){
@@ -3001,7 +3168,10 @@ async function rediscoverNow(id){
     alert(r.message);}catch(e){alert(e.message);}
 }
 function openLive(id){$('live').style.display='block';$('liveImg').src='/api/cameras/'+id+'/live.mjpg?t='+Date.now();}
-function closeLive(){$('live').style.display='none';$('liveImg').src='';}
+function closeLive(){$('live').style.display='none';$('liveImg').src='';
+  if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});}
+function liveFullscreen(){const el=$('live');
+  if(el.requestFullscreen)el.requestFullscreen().catch(()=>{});}
 const KIND_ICON={pessoa:'🧍',carro:'🚗',animal:'🐶'};
 async function loadEvents(){
   const f=$('eventFilter')?$('eventFilter').value:'';
@@ -3154,11 +3324,101 @@ async function loadAll(render=true){
   if(render){renderCameras();renderSettings();}
   loadStatus();
 }
+
+// ---- App instalável (PWA) + notificações do navegador ----
+let deferredInstall=null;
+window.addEventListener('beforeinstallprompt',e=>{
+  e.preventDefault();deferredInstall=e;renderPwaState();});
+window.addEventListener('appinstalled',()=>{deferredInstall=null;renderPwaState();});
+function isStandalone(){return window.matchMedia('(display-mode: standalone)').matches
+  || window.navigator.standalone===true;}
+function renderPwaState(){
+  const el=$('pwaState');if(!el)return;
+  if(isStandalone())el.innerHTML='✅ Você já está usando o <b>app instalado</b> (janela própria).';
+  else if(deferredInstall)el.innerHTML='✅ O Brave liberou a instalação: toque em <b>Instalar app</b>.';
+  else if(window.isSecureContext)el.innerHTML='Endereço seguro detectado. Se o botão não instalar, use o menu <b>☰ → Salvar e compartilhar → Instalar página como app…</b>';
+  else el.innerHTML='⚠ Este endereço é <code>http://</code> na rede de casa, então o Brave ainda não libera a instalação completa nem as notificações. Siga o passo a passo aqui embaixo (leva 1 minuto, uma vez só) — ou use o atalho do menu, que já abre em janela própria.';
+  const label=isStandalone()?'📲 App instalado':(deferredInstall?'📲 Instalar app':'📲 App no Brave');
+  $('installBtn').textContent=label;$('installBtn2').textContent=label.replace('📲 ','');
+}
+async function installApp(){
+  if(deferredInstall){deferredInstall.prompt();
+    const choice=await deferredInstall.userChoice.catch(()=>null);
+    if(choice&&choice.outcome==='accepted')deferredInstall=null;
+    renderPwaState();return;}
+  tab('ajuda');
+  $('appCard').scrollIntoView({behavior:'smooth'});
+}
+if('serviceWorker' in navigator && window.isSecureContext){
+  navigator.serviceWorker.register('/sw.js').catch(()=>{});
+}
+async function logout(){
+  try{await fetch('/api/auth/logout',{method:'POST'});}catch(e){}
+  location.reload();
+}
+// Notificações: liga/desliga guardado neste navegador; permissão só no clique.
+let notifyTimer=null,lastEventId=Number(localStorage.getItem('cameras_last_event')||0);
+function notifyOn(){return localStorage.getItem('cameras_notify')==='1';}
+function renderNotifyState(){
+  const t=$('notifyToggle');if(!t)return;
+  t.checked=notifyOn();
+  const el=$('notifyState');
+  if(!('Notification' in window)||!window.isSecureContext)
+    el.textContent='Neste endereço http:// o Brave não libera notificações do sistema — libere a origem na flag acima (ou use o HTTPS do Tailscale). Enquanto isso, com a opção ligada, o aviso aparece dentro desta página.';
+  else if(Notification.permission==='denied')
+    el.textContent='O Brave bloqueou as notificações deste endereço. Libere no cadeado/ícone ao lado da barra de endereço → Notificações → Permitir.';
+  else if(notifyOn()&&Notification.permission==='granted')
+    el.textContent='Ligado: alerta novo vira notificação do Windows enquanto o app estiver aberto.';
+  else el.textContent='Desligado.';
+}
+async function setNotify(on){
+  localStorage.setItem('cameras_notify',on?'1':'0');
+  if(on&&('Notification' in window)&&window.isSecureContext
+     &&Notification.permission==='default'){
+    try{await Notification.requestPermission();}catch(e){}
+  }
+  renderNotifyState();startNotifyPolling();
+}
+const NOTIFY_ICON={pessoa:'🧍',carro:'🚗',animal:'🐶'};
+async function pollEvents(){
+  if(!notifyOn())return;
+  let rows;try{rows=await api('/api/events');}catch(e){return;}
+  if(!rows.length)return;
+  const newest=Math.max(...rows.map(r=>r.id));
+  if(!lastEventId){lastEventId=newest;
+    localStorage.setItem('cameras_last_event',String(newest));return;}
+  const fresh=rows.filter(r=>r.id>lastEventId)
+    .sort((a,b)=>a.id-b.id);
+  lastEventId=newest;
+  localStorage.setItem('cameras_last_event',String(newest));
+  for(const r of fresh){
+    const title=`${NOTIFY_ICON[r.kind]||'📹'} ${r.label||'Pessoa'} detectado — ${r.camera}`;
+    const body=String(r.created_at||'').replace('T',' ');
+    if(('Notification' in window)&&window.isSecureContext
+       &&Notification.permission==='granted'){
+      const n=new Notification(title,{body,icon:'/icons/icon-192.png',
+        tag:'cameras-event-'+r.id});
+      n.onclick=()=>{window.focus();tab('eventos');n.close();};
+    }else{
+      const toast=$('toast');
+      toast.textContent=title+' • '+body;
+      toast.style.display='block';
+      setTimeout(()=>{toast.style.display='none';},12000);
+    }
+  }
+}
+function startNotifyPolling(){
+  if(notifyTimer)clearInterval(notifyTimer);
+  if(notifyOn()){pollEvents();notifyTimer=setInterval(pollEvents,30000);}
+}
+renderPwaState();renderNotifyState();
 (async()=>{
   const st=await fetch('/api/auth/state').then(r=>r.json());
   setupNeeded=st.setup_needed;
   if(!st.authed){showLogin();return;}
-  loadAll();
+  loadAll();startNotifyPolling();
+  const h=(location.hash||'').replace('#','');
+  if(['cameras','eventos','gravacoes','config','drive','ajuda'].includes(h))tab(h);
 })();
 </script>
 </body>
