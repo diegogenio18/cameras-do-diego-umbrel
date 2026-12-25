@@ -38,7 +38,7 @@ from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8765"))
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"

@@ -7,8 +7,13 @@ services:
     environment:
       APP_HOST: diego-cameras_web_1
       APP_PORT: 8765
+      # Sem a tela de login do Umbrel na frente: o painel já tem senha
+      # própria e o APK do celular conecta direto na porta 8765 (com a
+      # autenticação do Umbrel, o APK receberia o redirecionamento para
+      # a tela de login do Umbrel e não conseguiria entrar).
+      PROXY_AUTH_ADD: "false"
   web:
-    image: ghcr.io/diegogenio18/cameras-do-diego:1.2.0
+    image: ghcr.io/diegogenio18/cameras-do-diego:1.2.1
     restart: on-failure
     stop_grace_period: 1m
     environment:
