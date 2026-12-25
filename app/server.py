@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Câmeras do Diego — app completo para o Umbrel (v1.4.3).
+"""Câmeras do Diego — app completo para o Umbrel (v1.5.0).
 
 Recebe as 5 câmeras Yoosee via RTSP (Conexão NVR), detecta pessoa, carro e
 animal de forma leve (movimento acorda a análise; SSD MobileNet v1 COCO no
 OpenCV DNN confirma, com HOG de reserva só para pessoa), grava eventos e/ou
 24 horas com ffmpeg sem recodificar, controla cota de espaço e envia clipes
 ao Google Drive via rclone quando configurado pelo próprio Diego.
+
+v1.5.0: campainha LiveHome/EKEN integrada pela nuvem com conta secundária
+(compartilhada da conta proprietária por QR ou e-mail): toque e movimento
+viram eventos com foto quando a nuvem devolve, bateria/wifi/firmware no
+painel, horário de silêncio, aviso de bateria baixa, foto opcional no Drive
+e long-poll rápido para o APK tocar o celular. Chaves do cliente extraídas
+localmente do pacote oficial enviado por Diego; segredos cifrados e nunca
+exibidos. Câmeras, gravações e Drive seguem como antes.
 
 v1.4.3: manifesto da loja ganha o campo icon: com a URL do ícone novo
 (câmera com scanner), para o Umbrel exibir o ícone em vez do placeholder.
@@ -42,6 +50,7 @@ import base64
 import concurrent.futures
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import os
@@ -51,19 +60,22 @@ import shutil
 import signal
 import socket
 import sqlite3
+import struct
 import subprocess
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+import zipfile
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as _xml_escape
 from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "1.4.3"
+APP_VERSION = "1.5.0"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8765"))
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -203,7 +215,11 @@ def init_db():
                 ("kind", "TEXT NOT NULL DEFAULT 'pessoa'"),
                 ("label", "TEXT NOT NULL DEFAULT 'Pessoa'"),
                 ("confidence", "REAL NOT NULL DEFAULT 0"),
-                ("box", "TEXT NOT NULL DEFAULT ''")):
+                ("box", "TEXT NOT NULL DEFAULT ''"),
+                # v1.5.0 campainha: estado da foto e bateria no evento.
+                ("photo_status", "TEXT NOT NULL DEFAULT ''"),
+                ("photo_note", "TEXT NOT NULL DEFAULT ''"),
+                ("battery", "INTEGER")):
             if column not in existing_events:
                 c.execute("ALTER TABLE events ADD COLUMN %s %s" % (column, ddl))
         # Padrão seguro: testar 1 câmera antes de expandir para as 5.
@@ -238,6 +254,18 @@ DEFAULT_SETTINGS = {
     "events_per_day_estimate": 100,
     "auto_rediscover": True,          # achar a câmera sozinho se o IP mudar
     "rediscover_interval_minutes": 10,
+    # Campainha LiveHome (v1.5.0): tudo editável, desligar não apaga nada.
+    "doorbell_enabled": False,
+    "doorbell_name": "Campainha",
+    "doorbell_call_enabled": True,     # celular toca quando apertam
+    "doorbell_motion_alert": True,     # alerta de movimento (PIR)
+    "doorbell_save_photos": True,      # guardar foto do aviso
+    "doorbell_drive_enabled": False,   # enviar foto da campainha ao Drive
+    "doorbell_battery_alert": True,
+    "doorbell_battery_limit": 20,      # % para avisar bateria baixa
+    "doorbell_quiet_enabled": False,   # horário de silêncio
+    "doorbell_quiet_start": "22:00",
+    "doorbell_quiet_end": "07:00",
 }
 
 def get_settings():
@@ -251,6 +279,23 @@ def get_settings():
                     pass
     if out.get("drive_send_kinds") not in ("pessoa", "todos", "nenhum"):
         out["drive_send_kinds"] = "pessoa"
+    for key in ("doorbell_enabled", "doorbell_call_enabled",
+                "doorbell_motion_alert", "doorbell_save_photos",
+                "doorbell_drive_enabled", "doorbell_battery_alert",
+                "doorbell_quiet_enabled"):
+        out[key] = bool(out.get(key))
+    out["doorbell_name"] = str(out.get("doorbell_name") or "Campainha")[:60] \
+        or "Campainha"
+    try:
+        out["doorbell_battery_limit"] = max(
+            1, min(100, int(out.get("doorbell_battery_limit") or 20)))
+    except (TypeError, ValueError):
+        out["doorbell_battery_limit"] = 20
+    for key, fallback in (("doorbell_quiet_start", "22:00"),
+                          ("doorbell_quiet_end", "07:00")):
+        if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$",
+                        str(out.get(key) or "")):
+            out[key] = fallback
     return out
 
 def save_settings(data):
@@ -260,6 +305,16 @@ def save_settings(data):
                 continue
             if k == "drive_send_kinds" and v not in ("pessoa", "todos", "nenhum"):
                 continue
+            if k in ("doorbell_quiet_start", "doorbell_quiet_end") and not \
+                    re.match(r"^([01]\d|2[0-3]):[0-5]\d$", str(v or "")):
+                continue
+            if k == "doorbell_battery_limit":
+                try:
+                    v = max(1, min(100, int(v)))
+                except (TypeError, ValueError):
+                    continue
+            if k == "doorbell_name":
+                v = str(v or "Campainha").strip()[:60] or "Campainha"
             c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
                       (k, json.dumps(v)))
 
@@ -1572,7 +1627,10 @@ def recordings_usage():
         root = os.path.join(DATA_DIR, base)
         for dirpath, _dirs, names in os.walk(root):
             for name in names:
-                if name.endswith(".mp4"):
+                # Fotos da campainha (events/doorbell/...) contam no limite.
+                if name.endswith(".mp4") or (
+                        name.endswith(".jpg") and os.sep + "doorbell" + os.sep
+                        in dirpath + os.sep):
                     path = os.path.join(dirpath, name)
                     try:
                         size = os.path.getsize(path)
@@ -1591,7 +1649,8 @@ def is_protected(path):
                         (rel,)).fetchone()
         if row and row["protected"]:
             return True
-        row = c.execute("SELECT protected FROM events WHERE clip=?", (rel,)).fetchone()
+        row = c.execute("SELECT protected FROM events WHERE clip=? OR snapshot=?",
+                        (rel, rel)).fetchone()
         return bool(row and row["protected"])
 
 def cleanup_once():
@@ -1604,7 +1663,7 @@ def cleanup_once():
     for mtime, path, size in files:
         rel = os.path.relpath(path, DATA_DIR)
         m = re.match(r"(?:recordings|events)/cam(\d+)/", rel)
-        retention = cameras.get(int(m.group(1)), {}).get("retention_days", 15) if m else 15
+        retention = cameras.get(int(m.group(1)), {}).get("retention_days", 15) if m else 30
         too_old = mtime < now - int(retention) * 86400
         over_quota = settings["auto_delete_old"] and total > limit
         if (too_old or over_quota) and not is_protected(path):
@@ -1857,7 +1916,9 @@ def write_rclone_conf(client_id, client_secret, token, remote="gdrive"):
 def drive_destination(settings, cam_id, filename, when=None):
     when = when or datetime.now()
     cam = get_camera(cam_id) or {}
-    name = re.sub(r"[^\w\- ]", "", cam.get("name") or ("Câmera %d" % cam_id)).strip()
+    fallback = (settings.get("doorbell_name") or "Campainha") if cam_id == 0 \
+        else ("Câmera %d" % cam_id)
+    name = re.sub(r"[^\w\- ]", "", cam.get("name") or fallback).strip() or fallback
     return "%s:%s/%s/%s/%s" % (settings["drive_remote"], settings["drive_folder"],
                                name, when.strftime("%Y-%m-%d"), filename)
 
@@ -1879,7 +1940,17 @@ def maybe_enqueue_drive_event(event_id):
         return
     with db() as c:
         row = c.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
-    if not row or not row["clip"]:
+    if not row:
+        return
+    if row["camera_id"] == 0:
+        # Campainha: o liga/desliga próprio manda (não o drive_send_kinds
+        # das câmeras); vai a foto, já que não há clipe.
+        if settings.get("doorbell_drive_enabled") and row["snapshot"]:
+            with _db_lock, db() as c:
+                c.execute("UPDATE events SET drive_status='pendente' WHERE id=?",
+                          (event_id,))
+        return
+    if not row["clip"]:
         return
     mode = settings["drive_mode"]
     if mode == "protegidos" and not row["protected"]:
@@ -1998,8 +2069,25 @@ def drive_worker_once():
     # Eventos pendentes
     with db() as c:
         pending = [dict(r) for r in c.execute(
-            "SELECT * FROM events WHERE drive_status='pendente' AND clip!='' ORDER BY id LIMIT 5")]
+            "SELECT * FROM events WHERE drive_status='pendente' AND "
+            "(clip!='' OR (camera_id=0 AND snapshot!='')) ORDER BY id LIMIT 5")]
     for ev in pending:
+        if ev.get("camera_id") == 0:
+            if not settings.get("doorbell_drive_enabled"):
+                with _db_lock, db() as c:
+                    c.execute("UPDATE events SET drive_status='nao-enfileirado' "
+                              "WHERE id=?", (ev["id"],))
+                continue
+            when = datetime.fromisoformat(ev["created_at"])
+            dest = drive_destination(settings, 0,
+                                     os.path.basename(ev["snapshot"]), when)
+            ok, error = drive_upload(ev["snapshot"], dest)
+            with _db_lock, db() as c:
+                c.execute("UPDATE events SET drive_status=?, drive_error=? WHERE id=?",
+                          ("enviado" if ok else "erro", error, ev["id"]))
+            if ok:
+                log("Drive: foto da campainha do evento %d enviada" % ev["id"])
+            continue
         if not drive_kind_allowed(ev.get("kind"), settings):
             with _db_lock, db() as c:
                 c.execute("UPDATE events SET drive_status='nao-enfileirado' "
@@ -2056,6 +2144,1422 @@ def drive_loop():
         except Exception as exc:
             log("Drive: %s" % exc)
         time.sleep(60)
+
+# --------------------------------------------------------------------------
+# Campainha LiveHome/EKEN (v1.5.0)
+#
+# O Umbrel entra na nuvem LiveHome com uma CONTA SECUNDÁRIA (outro e-mail,
+# criada por Diego no app LiveHome) para quem a conta proprietária
+# compartilhou a campainha (QR ou e-mail). Assim o celular dele continua
+# logado como proprietário e a sessão daqui não derruba a dele (e vice-versa;
+# se alguém logar na conta secundária no celular, a nuvem manda kickout-app
+# e aqui vira erro claro + espera maior antes de reconectar).
+#
+# Implementação própria, só biblioteca padrão (urllib + socket). As duas
+# chaves do cliente (assinatura do login e login do socket) NÃO vêm no app:
+# Diego envia o pacote oficial APK/XAPK/DEX baixado por ele e a extração
+# acontece localmente, neste Umbrel; ou cola as chaves no painel. E-mail,
+# senha da conta secundária, chaves, código QR e identificadores ficam
+# cifrados (encrypt_text) em chaves próprias da tabela settings, fora de
+# DEFAULT_SETTINGS, e nunca voltam para a interface (só flags has_* e
+# valores mascarados) nem vão para o log.
+#
+# Transporte HTTP e socket são substituíveis (DOORBELL_HTTP_REQUEST /
+# DOORBELL_SOCKET_FACTORY) e os relógios/delays são injetáveis, para os
+# testes rodarem com nuvem simulada, sem rede.
+# --------------------------------------------------------------------------
+DOORBELL_API_BASE = "https://api.v2.gdxp.com/"
+DOORBELL_APP_VERSION = "2.6.2"
+DOORBELL_DEDUP_SECONDS = 20
+DOORBELL_PHOTO_DELAYS = (10, 10, 20, 30, 20)   # ~10s após o evento, até ~90s
+DOORBELL_PACKAGE_LIMIT = 90 * 1024 * 1024
+DOORBELL_QR_IMAGE_LIMIT = 15 * 1024 * 1024
+DOORBELL_SETTINGS_KEYS = (
+    "doorbell_enabled", "doorbell_name", "doorbell_call_enabled",
+    "doorbell_motion_alert", "doorbell_save_photos", "doorbell_drive_enabled",
+    "doorbell_battery_alert", "doorbell_battery_limit",
+    "doorbell_quiet_enabled", "doorbell_quiet_start", "doorbell_quiet_end")
+# Segredos: chave na tabela settings -> campo interno.
+DOORBELL_SECRET_KEYS = {
+    "email": "doorbell_secret_email",
+    "password": "doorbell_secret_password",
+    "login_key": "doorbell_secret_login_key",
+    "socket_key": "doorbell_secret_socket_key",
+    "socket_candidates": "doorbell_secret_socket_candidates",
+    "qr": "doorbell_secret_qr",
+    "qr_fields": "doorbell_secret_qr_fields",
+    "app_udid": "doorbell_secret_app_udid",
+    "device_udid": "doorbell_secret_device_udid",
+}
+DOORBELL_DEVICE_STATE_KEY = "doorbell_device_state_enc"
+DOORBELL_HTTP_REQUEST = None      # injetável p/ teste: fn(method,url,headers,data,timeout)->(status,bytes)
+DOORBELL_SOCKET_FACTORY = None    # injetável p/ teste: fn(host,port,timeout)->socket-like
+_doorbell_cond = threading.Condition()   # acorda o long-poll /api/doorbell/wait
+
+class DoorbellError(Exception):
+    """Erro da campainha com mensagem pronta em português (sem segredos)."""
+
+class DoorbellKickout(DoorbellError):
+    """A nuvem derrubou a sessão (kickout-app): outra entrada na conta."""
+
+def _settings_raw_get(key):
+    try:
+        return _settings_raw_get_inner(key)
+    except Exception:
+        return None      # banco ainda não criado (importação do módulo)
+
+def _settings_raw_get_inner(key):
+    with db() as c:
+        row = c.execute("SELECT value FROM settings WHERE key=?",
+                        (key,)).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row["value"])
+    except Exception:
+        return None
+
+def _settings_raw_set(key, value):
+    with _db_lock, db() as c:
+        if value is None:
+            c.execute("DELETE FROM settings WHERE key=?", (key,))
+        else:
+            c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                      (key, json.dumps(value)))
+
+def doorbell_secrets():
+    """Segredos decifrados (só uso interno; nunca devolver na API)."""
+    out = {}
+    for field, key in DOORBELL_SECRET_KEYS.items():
+        stored = _settings_raw_get(key)
+        plain = decrypt_text(stored) if isinstance(stored, str) else ""
+        if field in ("socket_candidates", "qr_fields"):
+            try:
+                out[field] = json.loads(plain) if plain else (
+                    [] if field == "socket_candidates" else {})
+            except Exception:
+                out[field] = [] if field == "socket_candidates" else {}
+        else:
+            out[field] = plain
+    return out
+
+def doorbell_save_secret(field, value):
+    key = DOORBELL_SECRET_KEYS[field]
+    if field in ("socket_candidates", "qr_fields"):
+        value = json.dumps(value or ([] if field == "socket_candidates" else {}))
+    _settings_raw_set(key, encrypt_text(str(value)) if value else None)
+
+def doorbell_erase_secrets():
+    for key in DOORBELL_SECRET_KEYS.values():
+        _settings_raw_set(key, None)
+    _settings_raw_set(DOORBELL_DEVICE_STATE_KEY, None)
+
+def doorbell_app_udid(secrets_map=None):
+    """Identificador deste 'app' perante a nuvem; gerado uma vez e guardado
+    cifrado (trocar a cada login faria a nuvem tratar como aparelho novo)."""
+    secrets_map = secrets_map if secrets_map is not None else doorbell_secrets()
+    udid = (secrets_map.get("app_udid") or "").strip()
+    if not udid:
+        udid = uuid.uuid4().hex
+        doorbell_save_secret("app_udid", udid)
+    return udid
+
+def mask_email(email):
+    email = (email or "").strip()
+    if "@" not in email:
+        return "***" if email else ""
+    local, domain = email.split("@", 1)
+    return (local[:1] or "*") + "***@" + domain
+
+def mask_value(value):
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    if len(value) <= 4:
+        return "***"
+    return value[:2] + "***" + value[-2:]
+
+def doorbell_settings(settings=None):
+    settings = settings if settings is not None else get_settings()
+    return {k: settings.get(k, DEFAULT_SETTINGS[k])
+            for k in DOORBELL_SETTINGS_KEYS}
+
+def _parse_hhmm(value):
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(value or ""))
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if hour > 23 or minute > 59:
+        return None
+    return hour * 60 + minute
+
+def doorbell_quiet_active(settings, now=None):
+    """Horário de silêncio (pode atravessar a meia-noite, ex. 22:00-07:00)."""
+    if not settings.get("doorbell_quiet_enabled"):
+        return False
+    start = _parse_hhmm(settings.get("doorbell_quiet_start"))
+    end = _parse_hhmm(settings.get("doorbell_quiet_end"))
+    if start is None or end is None or start == end:
+        return False
+    now = now or datetime.now()
+    cur = now.hour * 60 + now.minute
+    if start < end:
+        return start <= cur < end
+    return cur >= start or cur < end
+
+def doorbell_event_flags(settings, kind, now=None):
+    """Se o celular deve tocar/alertar. Silêncio e liga/desliga NÃO apagam o
+    histórico: o evento é sempre registrado; só estas flags mudam."""
+    quiet = doorbell_quiet_active(settings, now)
+    enabled = bool(settings.get("doorbell_enabled"))
+    ring = bool(enabled and kind == "campainha"
+                and settings.get("doorbell_call_enabled") and not quiet)
+    if kind == "campainha":
+        alert = bool(enabled and not quiet
+                     and (settings.get("doorbell_call_enabled")
+                          or settings.get("doorbell_motion_alert")))
+    elif kind == "movimento":
+        alert = bool(enabled and settings.get("doorbell_motion_alert")
+                     and not quiet)
+    elif kind == "bateria":
+        alert = bool(enabled and settings.get("doorbell_battery_alert")
+                     and not quiet)
+    else:
+        alert = False
+    return {"ring_phone": ring, "alert_phone": alert, "quiet": quiet}
+
+def decode_battery_level(raw):
+    """battery_level: byte baixo = % (255 = desconhecido), byte alto != 0
+    = carregando. Devolve (percentual ou None, carregando)."""
+    try:
+        raw = int(raw)
+    except (TypeError, ValueError):
+        return None, False
+    pct = raw & 0xFF
+    charging = bool((raw >> 8) & 0xFF)
+    if pct >= 255:
+        return None, charging
+    return max(0, min(100, pct)), charging
+
+def doorbell_next_backoff(current, kickout=False):
+    """Espera entre reconexões: 5s dobrando até 300s; kickout espera mais
+    (outra entrada está usando a conta secundária)."""
+    if kickout:
+        return min(300, max(60, int(current or 5) * 4))
+    return min(300, max(5, int(current or 5) * 2)) if current else 5
+
+# --- QR de compartilhamento: interpretação do código -----------------------
+def parse_doorbell_qr(code):
+    """Interpreta o código do QR do proprietário (JSON, URL, identificador
+    solto ou texto). Devolve {kind, fields, device_hint} — fields guarda os
+    pedaços úteis (udid/sn/token...) para a tentativa de aceitar o
+    compartilhamento; nada disso volta sem máscara para a interface."""
+    text = str(code or "").strip()
+    fields = {}
+
+    def harvest(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                lk = str(k).strip().lower()
+                if isinstance(v, (dict, list)):
+                    harvest(v)
+                elif lk in ("udid", "device_udid", "deviceudid", "peer",
+                            "sn", "serial", "serial_number", "token",
+                            "share_token", "sharetoken", "code", "id",
+                            "device_id", "deviceid"):
+                    fields.setdefault(lk, str(v).strip())
+
+    kind = "texto"
+    if text.startswith("{"):
+        try:
+            harvest(json.loads(text))
+            kind = "json"
+        except Exception:
+            pass
+    if kind == "texto" and re.match(r"^https?://", text, re.I):
+        kind = "url"
+        parsed = urllib.parse.urlparse(text)
+        harvest({k: v[0] for k, v in
+                 urllib.parse.parse_qs(parsed.query).items()})
+        if parsed.fragment:
+            harvest({k: v[0] for k, v in
+                     urllib.parse.parse_qs(parsed.fragment).items()})
+        if not fields:
+            tail = [p for p in parsed.path.split("/") if p]
+            if tail and re.fullmatch(r"[A-Za-z0-9_\-]{8,}", tail[-1]):
+                fields["udid"] = tail[-1]
+    if kind == "texto" and re.fullmatch(r"[A-Za-z0-9_\-]{8,64}", text) \
+            and any(ch.isdigit() for ch in text):
+        kind = "udid"
+        fields.setdefault("udid", text)
+    hint = (fields.get("udid") or fields.get("device_udid")
+            or fields.get("sn") or fields.get("device_id") or "")
+    return {"kind": kind, "fields": fields, "device_hint": hint}
+
+def decode_qr_image(data, cv2_module=None):
+    """Lê o QR de uma foto/print com o OpenCV que já vem no app. Sem OpenCV
+    ou sem QR legível, erro claro pedindo colar o código ou print nítido."""
+    module = cv2_module
+    if module is None:
+        if not HAS_CV2:
+            raise DoorbellError(
+                "Este Umbrel está sem o leitor de imagem (OpenCV), então não "
+                "consigo ler o QR da foto. Cole o código do QR no campo ao "
+                "lado, ou compartilhe por e-mail para a conta secundária.")
+        module = cv2
+    try:
+        frame = module.imdecode(
+            np.frombuffer(data, dtype=np.uint8), module.IMREAD_COLOR)
+    except Exception:
+        frame = None
+    if frame is None:
+        raise DoorbellError(
+            "Não consegui abrir essa imagem. Envie uma foto ou print em "
+            "PNG/JPG do QR de compartilhamento, ou cole o código.")
+    detector = module.QRCodeDetector()
+    candidates = [frame]
+    try:
+        gray = module.cvtColor(frame, module.COLOR_BGR2GRAY)
+        candidates.append(gray)
+        candidates.append(module.resize(
+            gray, None, fx=2, fy=2, interpolation=module.INTER_CUBIC))
+    except Exception:
+        pass
+    for img in candidates:
+        try:
+            ok, decoded, _points, _straight = detector.detectAndDecodeMulti(img)
+            if ok:
+                for text in decoded or []:
+                    if str(text).strip():
+                        return str(text).strip()
+        except Exception:
+            pass
+        try:
+            text, _points, _straight = detector.detectAndDecode(img)
+            if str(text or "").strip():
+                return str(text).strip()
+        except Exception:
+            pass
+    raise DoorbellError(
+        "Não achei um QR legível nessa imagem. Tente um print mais nítido, "
+        "com o QR inteiro e sem reflexo, ou cole o código do QR no campo "
+        "ao lado.")
+
+# --- Extração local das chaves do pacote oficial (APK/XAPK/DEX) ------------
+# Leitor DEX próprio e mínimo: só a tabela de strings, os valores estáticos
+# das classes e as strings carregadas por método (const-string). Heurísticas:
+# a chave de assinatura do login aparece como 'EKDB_...' (também dentro do
+# formato '%s/%s/%s<chave>'); a chave do socket é uma constante com cara de
+# segredo na mesma classe do nome "LiveHome" ou, em último caso, carregada
+# no mesmo método que a palavra "login". Vários candidatos do socket são
+# guardados cifrados e tentados em ordem no login do socket; o primeiro que
+# funcionar é promovido para a frente da lista.
+_SECRET_CHARS = set("&^%$#@!*+=~?|")
+_SECRET_RE = re.compile(r"^[A-Za-z0-9&^%$#@!*+=~?|_\-]{8,40}$")
+
+def _looks_like_secret(text):
+    return bool(_SECRET_RE.match(text or "")
+                and sum(c in _SECRET_CHARS for c in text) >= 2
+                and any(c.isalpha() for c in text)
+                and not text.startswith(("%s", "android", "androidx")))
+
+class _DexStrings:
+    """Strings + constantes estáticas + const-string por método de um DEX."""
+
+    def __init__(self, data):
+        if data[:4] != b"dex\n" or len(data) < 0x70:
+            raise ValueError("não é um arquivo DEX")
+        self.data = data
+        self.n_strings, self.strings_off = struct.unpack_from("<II", data, 0x38)
+        self.n_types, self.types_off = struct.unpack_from("<II", data, 0x40)
+        self.n_classes, self.classes_off = struct.unpack_from("<II", data, 0x60)
+        if self.n_strings > 2_000_000 or self.n_classes > 500_000:
+            raise ValueError("DEX grande demais")
+        self.strings = [self._read_string(i) for i in range(self.n_strings)]
+        self.index = {}
+        for i, s in enumerate(self.strings):
+            self.index.setdefault(s, i)
+
+    def _uleb(self, off):
+        result = shift = 0
+        while True:
+            byte = self.data[off]
+            off += 1
+            result |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                return result, off
+
+    def _read_string(self, i):
+        off = struct.unpack_from("<I", self.data,
+                                 self.strings_off + 4 * i)[0]
+        _length, off = self._uleb(off)
+        end = self.data.index(b"\x00", off)
+        return self.data[off:end].decode("utf-8", "replace")
+
+    def static_string_groups(self):
+        """Uma lista de strings por classe (valores static final)."""
+        data = self.data
+        for c in range(self.n_classes):
+            base = self.classes_off + 32 * c
+            class_idx = struct.unpack_from("<I", data, base)[0]
+            values_off = struct.unpack_from("<I", data, base + 28)[0]
+            if not values_off or class_idx >= self.n_types:
+                continue
+            try:
+                count, off = self._uleb(values_off)
+                found = []
+                for _ in range(count):
+                    header = data[off]
+                    off += 1
+                    vtype, arg = header & 0x1F, header >> 5
+                    if vtype == 0x17:            # string
+                        idx = int.from_bytes(data[off:off + arg + 1], "little")
+                        off += arg + 1
+                        if idx < self.n_strings:
+                            found.append(self.strings[idx])
+                    elif vtype in (0x1E, 0x1F):  # null / boolean: sem bytes
+                        pass
+                    elif vtype in (0x00, 0x02, 0x03, 0x04, 0x06, 0x10,
+                                   0x11, 0x18, 0x19, 0x1A, 0x1B):
+                        off += arg + 1
+                    else:                        # array/anotação: para aqui
+                        break
+            except (IndexError, struct.error):
+                continue
+            if found:
+                yield found
+
+    def method_string_groups(self):
+        """Conjunto de strings carregadas (const-string) em cada método."""
+        data = self.data
+        for c in range(self.n_classes):
+            class_data_off = struct.unpack_from(
+                "<I", data, self.classes_off + 32 * c + 24)[0]
+            if not class_data_off:
+                continue
+            try:
+                static_fields, off = self._uleb(class_data_off)
+                instance_fields, off = self._uleb(off)
+                direct_methods, off = self._uleb(off)
+                virtual_methods, off = self._uleb(off)
+                for _ in range(static_fields + instance_fields):
+                    _diff, off = self._uleb(off)
+                    _flags, off = self._uleb(off)
+                for count in (direct_methods, virtual_methods):
+                    for _ in range(count):
+                        _diff, off = self._uleb(off)
+                        _flags, off = self._uleb(off)
+                        code_off, off = self._uleb(off)
+                        if code_off:
+                            yield self._const_strings(code_off)
+            except (IndexError, struct.error):
+                continue
+
+    def _const_strings(self, code_off):
+        data = self.data
+        size = struct.unpack_from("<I", data, code_off + 12)[0]
+        base = code_off + 16
+        found = set()
+        for unit in range(size):
+            pos = base + 2 * unit
+            if pos >= len(data):
+                break
+            opcode = data[pos]
+            if opcode == 0x1A and unit + 1 < size:       # const-string
+                idx = struct.unpack_from("<H", data, pos + 2)[0]
+            elif opcode == 0x1B and unit + 2 < size:     # const-string/jumbo
+                idx = struct.unpack_from("<I", data, pos + 2)[0]
+            else:
+                continue
+            if idx < self.n_strings:
+                found.add(self.strings[idx])
+        return found
+
+def _dex_blobs_from_package(data, depth=0):
+    """(nome, bytes) de cada classes*.dex num APK/XAPK/DEX solto."""
+    if data[:4] == b"dex\n":
+        yield "classes.dex", data
+        return
+    if depth > 2:
+        return
+    total = 0
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for info in archive.infolist():
+            name = info.filename
+            base = name.rsplit("/", 1)[-1]
+            if re.fullmatch(r"classes\d*\.dex", base):
+                if info.file_size > 120 * 1024 * 1024:
+                    continue
+                total += info.file_size
+                if total > 250 * 1024 * 1024:
+                    break
+                yield name, archive.read(info)
+            elif name.lower().endswith(".apk") and "/" not in name \
+                    and not base.startswith("config."):
+                # XAPK: o APK principal vem dentro do pacote.
+                if info.file_size <= DOORBELL_PACKAGE_LIMIT:
+                    yield from _dex_blobs_from_package(
+                        archive.read(info), depth + 1)
+
+def extract_doorbell_keys(package_bytes):
+    """Extrai (chave_login, [candidatos_socket]) do pacote, 100% local.
+    Nunca devolve as chaves para a interface — quem chama guarda cifrado."""
+    login_key = ""
+    scores = {}
+    dex_count = 0
+    for _name, blob in _dex_blobs_from_package(package_bytes):
+        dex_count += 1
+        dex = _DexStrings(blob)
+        pool = set(dex.strings)
+        if not login_key:
+            for text in dex.strings:
+                m = re.fullmatch(r"%s/%s/%s(EKDB_\S{6,40})", text)
+                if m and m.group(1) in pool:
+                    login_key = m.group(1)
+                    break
+            if not login_key:
+                for text in dex.strings:
+                    if re.fullmatch(r"EKDB_\S{8,40}", text) \
+                            and _looks_like_secret(text):
+                        login_key = text
+                        break
+        for group in dex.static_string_groups():
+            if "LiveHome" in group:
+                for text in group:
+                    if _looks_like_secret(text) \
+                            and not text.startswith("EKDB_"):
+                        scores[text] = scores.get(text, 0) + 2
+        if not scores:
+            for group in dex.method_string_groups():
+                if "login" in group:
+                    for text in group:
+                        if _looks_like_secret(text) \
+                                and not text.startswith("EKDB_"):
+                            scores[text] = scores.get(text, 0) + 1
+    if not dex_count:
+        raise DoorbellError(
+            "Não achei o código do app (classes.dex) nesse arquivo. Envie o "
+            "pacote oficial do LiveHome/Aiwit (APK ou XAPK) baixado por "
+            "você, sem descompactar.")
+    candidates = sorted(scores, key=lambda k: (-scores[k], k))[:10]
+    return login_key, candidates
+
+# --- Nuvem LiveHome: REST ---------------------------------------------------
+def doorbell_http_request(method, url, headers=None, data=None, timeout=15):
+    """Transporte HTTP substituível nos testes. Devolve (status, bytes)."""
+    if DOORBELL_HTTP_REQUEST is not None:
+        return DOORBELL_HTTP_REQUEST(method, url, headers or {}, data, timeout)
+    request = urllib.request.Request(url, data=data, method=method,
+                                     headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read() if hasattr(exc, "read") else b""
+
+def _doorbell_headers(app_udid):
+    return {
+        "AppName": "LiveHome",
+        "AppLang": "en",
+        "AppVersion": DOORBELL_APP_VERSION,
+        "AppID": app_udid,
+        "OS": "2",
+        "User-Agent": "okhttp/4.9.0",
+    }
+
+def _doorbell_json(method, url, headers=None, data=None, timeout=15):
+    status, body = doorbell_http_request(method, url, headers, data, timeout)
+    try:
+        payload = json.loads(body.decode("utf-8", "replace")) if body else {}
+    except Exception:
+        payload = {}
+    return status, payload if isinstance(payload, dict) else {}
+
+def _result_ok(payload):
+    return str(payload.get("resultCode", "")).strip() in ("0", "0.0")
+
+def doorbell_missing_parts(secrets_map):
+    missing = []
+    if not (secrets_map.get("email") or "").strip():
+        missing.append("o e-mail da conta secundária")
+    if not secrets_map.get("password"):
+        missing.append("a senha da conta secundária")
+    if not secrets_map.get("login_key"):
+        missing.append("a chave de assinatura do login (passo 3)")
+    if not secrets_map.get("socket_key") \
+            and not secrets_map.get("socket_candidates"):
+        missing.append("a chave do socket (passo 3)")
+    return missing
+
+def doorbell_configured(secrets_map=None):
+    secrets_map = secrets_map if secrets_map is not None else doorbell_secrets()
+    return not doorbell_missing_parts(secrets_map)
+
+def doorbell_rest_login(secrets_map=None):
+    """Login REST + check_session. Devolve (session_id, ip, porta, payload
+    do check_session). Erros em português nomeando conta/senha/chaves."""
+    secrets_map = secrets_map if secrets_map is not None else doorbell_secrets()
+    missing = doorbell_missing_parts(secrets_map)
+    if missing:
+        raise DoorbellError(
+            "Falta configurar: " + ", ".join(missing) + ". Siga os passos "
+            "da aba Campainha aqui no painel.")
+    email = secrets_map["email"].strip()
+    app_udid = doorbell_app_udid(secrets_map)
+    sign_source = "%s/%s%s" % (email, secrets_map["password"],
+                               secrets_map["login_key"])
+    form = urllib.parse.urlencode({
+        "username": email,
+        "password": secrets_map["password"],
+        "pushToken": "pushToken",
+        "sign": hashlib.md5(sign_source.encode("utf-8")).hexdigest(),
+        "appSn": app_udid,
+    }).encode("utf-8")
+    headers = dict(_doorbell_headers(app_udid),
+                   **{"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        _status, payload = _doorbell_json(
+            "POST", DOORBELL_API_BASE + "app_group/login", headers, form)
+    except Exception:
+        raise DoorbellError(
+            "Não consegui falar com a nuvem LiveHome agora. Confira a "
+            "internet do Umbrel e tente de novo.")
+    session_id = str((payload.get("content") or {}).get("session_id") or "")
+    if not _result_ok(payload) or not session_id:
+        raise DoorbellError(
+            "A nuvem LiveHome recusou o login da conta secundária %s. "
+            "Confira o e-mail e a senha DA CONTA SECUNDÁRIA (a nova, não a "
+            "do proprietário) e se as chaves vieram do pacote oficial "
+            "atual do LiveHome (passo 3)." % mask_email(email))
+    url = "%scheck_session/%s/%s" % (
+        DOORBELL_API_BASE, urllib.parse.quote(session_id, safe=""),
+        urllib.parse.quote(app_udid, safe=""))
+    try:
+        _status, check = _doorbell_json(
+            "GET", url, _doorbell_headers(app_udid))
+    except Exception:
+        raise DoorbellError(
+            "Entrei na conta secundária, mas a nuvem não respondeu ao "
+            "preparar a conexão. Tente de novo em instantes.")
+    servers = (check.get("content") or {}).get("cmd_servers") or []
+    if not _result_ok(check) or not servers:
+        raise DoorbellError(
+            "Entrei na conta secundária %s, mas a nuvem não indicou o "
+            "servidor de avisos. Tente de novo; se repetir, confira se a "
+            "campainha já foi compartilhada com essa conta."
+            % mask_email(email))
+    server = servers[0] if isinstance(servers[0], dict) else {}
+    return session_id, str(server.get("ip") or ""), int(server.get("port") or 0), check
+
+def doorbell_socket_candidates(secrets_map):
+    candidates = [str(c) for c in (secrets_map.get("socket_candidates") or [])
+                  if str(c).strip()]
+    single = (secrets_map.get("socket_key") or "").strip()
+    if single and single not in candidates:
+        candidates.insert(0, single)
+    return candidates
+
+def _open_doorbell_socket(host, port, timeout=15):
+    if DOORBELL_SOCKET_FACTORY is not None:
+        return DOORBELL_SOCKET_FACTORY(host, port, timeout)
+    return socket.create_connection((host, port), timeout=timeout)
+
+class _LineSocket:
+    """Socket TCP com mensagens JSON, uma por linha (leitura com buffer)."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buffer = b""
+        self.send_lock = threading.Lock()
+
+    def send_json(self, obj):
+        line = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+        with self.send_lock:
+            self.sock.sendall(line)
+
+    def read_json(self, timeout=None):
+        """Próxima mensagem, ou None se o timeout estourar sem linha cheia.
+        Levanta ConnectionError se a nuvem fechar a conexão."""
+        if timeout is not None:
+            try:
+                self.sock.settimeout(timeout)
+            except Exception:
+                pass
+        while b"\n" not in self.buffer:
+            try:
+                chunk = self.sock.recv(65536)
+            except (socket.timeout, TimeoutError):
+                return None
+            if not chunk:
+                raise ConnectionError("a nuvem fechou a conexão")
+            self.buffer += chunk
+        line, self.buffer = self.buffer.split(b"\n", 1)
+        line = line.strip()
+        if not line:
+            return {}
+        try:
+            obj = json.loads(line.decode("utf-8", "replace"))
+        except Exception:
+            return {}
+        return obj if isinstance(obj, dict) else {}
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+def _socket_login_once(host, port, secrets_map, session_hint=""):
+    """Abre o socket e tenta as chaves candidatas EM ORDEM (uma conexão por
+    candidata). Devolve (_LineSocket, devices, chave_que_funcionou)."""
+    email = secrets_map["email"].strip()
+    app_udid = doorbell_app_udid(secrets_map)
+    candidates = doorbell_socket_candidates(secrets_map)
+    if not candidates:
+        raise DoorbellError(
+            "Falta a chave do socket (passo 3 da aba Campainha): envie o "
+            "pacote oficial do LiveHome ou cole a chave.")
+    last_error = None
+    for candidate in candidates:
+        line_sock = None
+        try:
+            line_sock = _LineSocket(_open_doorbell_socket(host, port))
+            token = "0" + hashlib.md5(
+                (candidate + app_udid + "login").encode("utf-8")).hexdigest()
+            line_sock.send_json({
+                "cmd": "login", "udid": app_udid, "username": email,
+                "pushToken": "pushToken", "lang": "en",
+                "AppName": "LiveHome", "k": token})
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                message = line_sock.read_json(timeout=5)
+                if message is None:
+                    continue
+                if message.get("cmd") == "kickout-app":
+                    raise DoorbellKickout(
+                        "A nuvem derrubou esta sessão: alguém entrou na "
+                        "conta secundária em outro lugar (celular/app). "
+                        "Use a conta secundária SÓ aqui no Umbrel e a do "
+                        "proprietário no seu celular.")
+                if message.get("cmd") != "login":
+                    continue
+                if str(message.get("err_no", "")).strip() in ("0", "0.0"):
+                    devices = message.get("devices") or []
+                    return line_sock, devices, candidate
+                last_error = DoorbellError(
+                    "A nuvem recusou a chave do socket. Se você colou as "
+                    "chaves à mão, confira se não trocou as duas; se "
+                    "enviou o pacote, tente o pacote oficial mais recente "
+                    "do LiveHome (passo 3).")
+                break
+            else:
+                last_error = DoorbellError(
+                    "A nuvem não respondeu ao login do canal de avisos. "
+                    "Tente de novo em instantes.")
+        except DoorbellKickout:
+            if line_sock:
+                line_sock.close()
+            raise
+        except DoorbellError:
+            raise
+        except Exception:
+            last_error = DoorbellError(
+                "Não consegui abrir o canal de avisos da nuvem LiveHome. "
+                "Confira a internet do Umbrel e tente de novo.")
+        if line_sock:
+            line_sock.close()
+    raise last_error or DoorbellError("Não consegui conectar na campainha.")
+
+def _promote_socket_candidate(candidate, secrets_map):
+    candidates = doorbell_socket_candidates(secrets_map)
+    if candidates and candidates[0] != candidate:
+        candidates = [candidate] + [c for c in candidates if c != candidate]
+        doorbell_save_secret("socket_candidates", candidates)
+    if (secrets_map.get("socket_key") or "") != candidate:
+        doorbell_save_secret("socket_key", candidate)
+
+def doorbell_probe_devices(secrets_map=None):
+    """Login curto (REST + socket) só para ver quais aparelhos a conta
+    secundária já enxerga. Fecha o socket ao sair (não fica persistente)."""
+    secrets_map = secrets_map if secrets_map is not None else doorbell_secrets()
+    _session, host, port, _check = doorbell_rest_login(secrets_map)
+    line_sock, devices, candidate = _socket_login_once(host, port, secrets_map)
+    try:
+        _promote_socket_candidate(candidate, secrets_map)
+        return [d for d in devices if isinstance(d, dict)]
+    finally:
+        line_sock.close()
+
+# --- Eventos da campainha ---------------------------------------------------
+def _doorbell_event_row(row, settings=None):
+    settings = settings if settings is not None else get_settings()
+    try:
+        event_time = datetime.fromisoformat(row.get("created_at") or "")
+    except Exception:
+        event_time = None
+    # Flags pelo horário DO EVENTO: toque no silêncio não vira toque depois.
+    flags = doorbell_event_flags(settings, row.get("kind") or "", event_time)
+    return {
+        "id": row["id"],
+        "created_at": row["created_at"],
+        "camera_id": 0,
+        "camera": settings.get("doorbell_name") or "Campainha",
+        "kind": row.get("kind") or "",
+        "label": row.get("label") or "",
+        "snapshot": row.get("snapshot") or "",
+        "clip": row.get("clip") or "",
+        "photo_status": row.get("photo_status") or (
+            "ok" if row.get("snapshot") else "sem-foto"),
+        "photo_note": row.get("photo_note") or "",
+        "battery": row.get("battery"),
+        "protected": bool(row.get("protected")),
+        "drive_status": row.get("drive_status") or "nao-enfileirado",
+        "drive_error": row.get("drive_error") or "",
+        "ring_phone": flags["ring_phone"],
+        "alert_phone": flags["alert_phone"],
+        "quiet": flags["quiet"],
+    }
+
+def doorbell_events(limit=50, since_id=None):
+    settings = get_settings()
+    with db() as c:
+        if since_id is not None:
+            rows = [dict(r) for r in c.execute(
+                "SELECT * FROM events WHERE camera_id=0 AND id>? "
+                "ORDER BY id ASC LIMIT 200", (int(since_id),))]
+        else:
+            rows = [dict(r) for r in c.execute(
+                "SELECT * FROM events WHERE camera_id=0 "
+                "ORDER BY id DESC LIMIT ?",
+                (max(1, min(200, int(limit or 50))),))]
+    return [_doorbell_event_row(r, settings) for r in rows]
+
+def _notify_doorbell_waiters():
+    with _doorbell_cond:
+        _doorbell_cond.notify_all()
+
+def register_doorbell_event(kind, now=None, battery=None, fetch_photo=True):
+    """Registra toque/movimento/bateria (sempre, mesmo no silêncio).
+    Dedup: mesmo tipo em menos de 20s é o mesmo aviso repetido da nuvem.
+    Devolve o id do evento ou None se foi duplicado."""
+    now = now or datetime.now()
+    labels = {"campainha": "Campainha",
+              "movimento": "Movimento na campainha",
+              "bateria": "Bateria da campainha"}
+    if kind not in labels:
+        return None
+    settings = get_settings()
+    if kind in ("campainha", "movimento"):
+        with db() as c:
+            row = c.execute(
+                "SELECT created_at FROM events WHERE camera_id=0 AND kind=? "
+                "ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
+        if row:
+            try:
+                last = datetime.fromisoformat(row["created_at"])
+                if 0 <= (now - last).total_seconds() < DOORBELL_DEDUP_SECONDS:
+                    return None
+            except Exception:
+                pass
+    save_photos = bool(settings.get("doorbell_save_photos")) \
+        and kind in ("campainha", "movimento")
+    photo_status = "pendente" if save_photos else "sem-foto"
+    photo_note = "" if save_photos else (
+        "Sem foto: guardar fotos da campainha está desligado no painel."
+        if kind in ("campainha", "movimento") else "")
+    with _db_lock, db() as c:
+        cur = c.execute(
+            "INSERT INTO events(camera_id,created_at,snapshot,kind,label,"
+            "photo_status,photo_note,battery) VALUES(0,?,'',?,?,?,?,?)",
+            (now.isoformat(timespec="seconds"), kind, labels[kind],
+             photo_status, photo_note, battery))
+        event_id = cur.lastrowid
+    log("Campainha: %s (evento %d)" % (labels[kind].lower(), event_id))
+    _notify_doorbell_waiters()
+    if save_photos and fetch_photo:
+        threading.Thread(target=doorbell_fetch_photo_for_event,
+                         args=(event_id, now), daemon=True).start()
+    return event_id
+
+def maybe_register_battery_event(battery, charging=False, now=None):
+    """Bateria cruzou o limite: evento 'bateria' no máximo 1x por dia."""
+    now = now or datetime.now()
+    settings = get_settings()
+    if battery is None or charging:
+        return None
+    if not settings.get("doorbell_battery_alert"):
+        return None
+    try:
+        limit = int(settings.get("doorbell_battery_limit") or 20)
+    except (TypeError, ValueError):
+        limit = 20
+    if battery > limit:
+        return None
+    with db() as c:
+        row = c.execute(
+            "SELECT created_at FROM events WHERE camera_id=0 AND "
+            "kind='bateria' ORDER BY id DESC LIMIT 1").fetchone()
+    if row and str(row["created_at"])[:10] == now.strftime("%Y-%m-%d"):
+        return None
+    return register_doorbell_event("bateria", now=now, battery=battery,
+                                   fetch_photo=False)
+
+# --- Foto do evento (miniatura na nuvem, via OSS assinado) ------------------
+def _thumbnail_key(file_name):
+    base, _ext = os.path.splitext(str(file_name or ""))
+    return base + ".jpg"
+
+def _clip_timestamp(file_name):
+    m = re.match(r"(\d{14})", os.path.basename(str(file_name or "")))
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+
+def choose_photo_item(items, event_time):
+    """Escolhe o clipe/foto da nuvem mais perto do evento (janela de -2min
+    a +10min, preferindo logo depois do toque)."""
+    best = None
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        stamp = _clip_timestamp(item.get("fileName"))
+        if stamp is None:
+            continue
+        delta = (stamp - event_time).total_seconds()
+        if delta < -120 or delta > 600:
+            continue
+        score = abs(delta) + (0 if delta >= -15 else 60)
+        if best is None or score < best[0]:
+            best = (score, item)
+    return best[1] if best else None
+
+def _oss_signed_headers(bucket, key, access_key_id, access_key_secret,
+                        security_token, when=None):
+    from email.utils import formatdate
+    date = formatdate((when or datetime.now(timezone.utc)).timestamp(),
+                      usegmt=True)
+    to_sign = "GET\n\n\n%s\nx-oss-security-token:%s\n/%s/%s" % (
+        date, security_token, bucket, key)
+    signature = base64.b64encode(hmac.new(
+        access_key_secret.encode("utf-8"), to_sign.encode("utf-8"),
+        hashlib.sha1).digest()).decode()
+    return {"Date": date,
+            "x-oss-security-token": security_token,
+            "Authorization": "OSS %s:%s" % (access_key_id, signature)}
+
+def doorbell_download_photo(session_id, app_udid, device_udid, event_time):
+    """Procura a miniatura do evento na nuvem e baixa. Devolve bytes JPEG
+    ou None se a nuvem não tiver foto/clipe (ex.: sem assinatura)."""
+    headers = _doorbell_headers(app_udid)
+    items = []
+    for day_offset in (0, 1):
+        day = (event_time + timedelta(days=day_offset)).strftime("%Y%m%d")
+        for page in range(3):
+            url = "%soss_get_files_v8/%s/%s/%s/%d/0/0" % (
+                DOORBELL_API_BASE, urllib.parse.quote(session_id, safe=""),
+                day, urllib.parse.quote(device_udid, safe=""), page)
+            _status, payload = _doorbell_json("GET", url, headers)
+            found = (payload.get("content") or {}).get("items") or []
+            items.extend(found)
+            if len(found) < 10:
+                break
+        if choose_photo_item(items, event_time):
+            break
+    item = choose_photo_item(items, event_time)
+    if not item:
+        return None
+    bucket = str(item.get("bucket") or "")
+    endpoint = str(item.get("endpoint") or "").strip()
+    endpoint = re.sub(r"^https?://", "", endpoint).strip("/")
+    key = _thumbnail_key(item.get("fileName"))
+    if not bucket or not endpoint or not key.strip(".jpg"):
+        return None
+    sts_url = "%ssts/token/%s/%s/9" % (
+        DOORBELL_API_BASE, urllib.parse.quote(session_id, safe=""),
+        urllib.parse.quote(endpoint, safe=""))
+    _status, payload = _doorbell_json("GET", sts_url, headers)
+    content = payload.get("content") or {}
+    access_key_id = str(content.get("AccessKeyId") or "")
+    access_key_secret = str(content.get("AccessKeySecret") or "")
+    security_token = str(content.get("SecurityToken") or "")
+    if not (access_key_id and access_key_secret and security_token):
+        return None
+    signed = _oss_signed_headers(bucket, key, access_key_id,
+                                 access_key_secret, security_token)
+    url = "https://%s.%s/%s" % (bucket, endpoint,
+                                urllib.parse.quote(key, safe="/"))
+    status, body = doorbell_http_request("GET", url, signed, None, 30)
+    if status != 200 or not body or body[:2] != b"\xff\xd8":
+        return None
+    return body
+
+def doorbell_fetch_photo_for_event(event_id, event_time, delays=None,
+                                   sleep_fn=None):
+    """Tenta a foto ~10s após o evento, com novas tentativas até ~90s.
+    Sem foto na nuvem, o evento fica 'sem-foto' com nota clara."""
+    delays = DOORBELL_PHOTO_DELAYS if delays is None else delays
+    sleep_fn = sleep_fn or time.sleep
+    secrets_map = doorbell_secrets()
+    device_udid = (secrets_map.get("device_udid") or "").strip()
+    photo = None
+    if device_udid and doorbell_configured(secrets_map):
+        session_id = DOORBELL.session_id
+        for delay in delays:
+            if delay:
+                sleep_fn(delay)
+            try:
+                if not session_id:
+                    session_id, _h, _p, _c = doorbell_rest_login(secrets_map)
+                photo = doorbell_download_photo(
+                    session_id, doorbell_app_udid(secrets_map),
+                    device_udid, event_time)
+            except Exception:
+                photo = None
+                session_id = ""      # sessão pode ter vencido: reloga
+            if photo:
+                break
+    if not photo:
+        with _db_lock, db() as c:
+            c.execute(
+                "UPDATE events SET photo_status='sem-foto', photo_note=? "
+                "WHERE id=? AND snapshot=''",
+                ("Sem foto: a nuvem LiveHome não devolveu imagem deste "
+                 "aviso (pode não haver clipe/foto sem assinatura no "
+                 "LiveHome). O aviso em si foi registrado.", event_id))
+        _notify_doorbell_waiters()
+        return False
+    with db() as c:
+        row = c.execute("SELECT kind FROM events WHERE id=?",
+                        (event_id,)).fetchone()
+    kind = row["kind"] if row else "campainha"
+    rel_dir = os.path.join("events", "doorbell",
+                           event_time.strftime("%Y-%m-%d"))
+    os.makedirs(os.path.join(DATA_DIR, rel_dir), exist_ok=True)
+    rel = os.path.join(rel_dir, "%s-%s-%d.jpg" % (
+        event_time.strftime("%H-%M-%S"), kind, event_id))
+    with open(os.path.join(DATA_DIR, rel), "wb") as f:
+        f.write(photo)
+    with _db_lock, db() as c:
+        c.execute("UPDATE events SET snapshot=?, photo_status='ok', "
+                  "photo_note='' WHERE id=?", (rel, event_id))
+    _notify_doorbell_waiters()
+    maybe_enqueue_drive_event(event_id)
+    return True
+
+# --- Cliente em segundo plano ------------------------------------------------
+class DoorbellClient:
+    """Thread que mantém o socket de avisos: reconecta com espera crescente
+    (5s dobrando até 300s), heartbeat a cada 10s, kickout vira erro claro
+    com espera maior. Para quando desligado no painel."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.connected = False
+        self.connecting = False
+        self.last_error = ""
+        self.session_id = ""
+        self.thread = None
+        self.stop_event = threading.Event()
+        self.line_sock = None
+        self.heartbeat_seconds = 10
+        self.device = {
+            "found": False, "name_masked": "", "battery": None,
+            "charging": False, "rssi": None, "ssid": "", "firmware": "",
+            "online": False, "last_seen": "",
+        }
+        self._load_device_state()
+
+    def _load_device_state(self):
+        stored = _settings_raw_get(DOORBELL_DEVICE_STATE_KEY)
+        plain = decrypt_text(stored) if isinstance(stored, str) else ""
+        if plain:
+            try:
+                saved = json.loads(plain)
+                if isinstance(saved, dict):
+                    for key in self.device:
+                        if key in saved:
+                            self.device[key] = saved[key]
+                    self.device["online"] = False
+            except Exception:
+                pass
+
+    def _save_device_state(self):
+        _settings_raw_set(DOORBELL_DEVICE_STATE_KEY,
+                          encrypt_text(json.dumps(self.device)))
+
+    def update_device(self, **fields):
+        with self.lock:
+            self.device.update(fields)
+            snapshot = dict(self.device)
+        _settings_raw_set(DOORBELL_DEVICE_STATE_KEY,
+                          encrypt_text(json.dumps(snapshot)))
+
+    def device_payload(self):
+        with self.lock:
+            device = dict(self.device)
+        secrets_map = doorbell_secrets()
+        device["found"] = bool(device.get("found")
+                               or secrets_map.get("device_udid"))
+        return device
+
+    def start(self):
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                return False
+            self.stop_event = threading.Event()
+            self.thread = threading.Thread(target=self._loop, daemon=True,
+                                           name="campainha-livehome")
+            self.thread.start()
+            return True
+
+    def stop(self):
+        self.stop_event.set()
+        line_sock = self.line_sock
+        if line_sock:
+            line_sock.close()
+        with self.lock:
+            self.connected = False
+            self.connecting = False
+            self.device["online"] = False
+
+    def send(self, obj):
+        line_sock = self.line_sock
+        if not line_sock or not self.connected:
+            return False
+        try:
+            line_sock.send_json(obj)
+            return True
+        except Exception:
+            return False
+
+    def refresh(self):
+        """Acorda a campainha e pede estado/bateria/wifi de novo."""
+        secrets_map = doorbell_secrets()
+        app_udid = doorbell_app_udid(secrets_map)
+        device_udid = (secrets_map.get("device_udid") or "").strip()
+        ok = self.send({"cmd": "devices-state", "udid": app_udid})
+        if device_udid:
+            ok = self.send({"cmd": "wakeup", "udid": app_udid,
+                            "peer": device_udid}) or ok
+        return ok
+
+    def _loop(self):
+        backoff = 5
+        while not self.stop_event.is_set():
+            settings = get_settings()
+            if not settings.get("doorbell_enabled"):
+                break
+            secrets_map = doorbell_secrets()
+            if not doorbell_configured(secrets_map):
+                with self.lock:
+                    self.last_error = (
+                        "Falta configurar: "
+                        + ", ".join(doorbell_missing_parts(secrets_map))
+                        + ". Siga os passos da aba Campainha.")
+                    self.connecting = False
+                break
+            with self.lock:
+                self.connecting = True
+            try:
+                self._connect_once(secrets_map)
+                backoff = 5
+                if self.stop_event.is_set():
+                    break
+                raise DoorbellError(
+                    "A conexão com a nuvem LiveHome caiu. Vou reconectar "
+                    "sozinho; confira a internet do Umbrel se repetir.")
+            except DoorbellKickout as exc:
+                backoff = doorbell_next_backoff(backoff, kickout=True)
+                with self.lock:
+                    self.last_error = str(exc)
+                log("Campainha: sessão derrubada (kickout); nova tentativa "
+                    "em %ds" % backoff)
+            except DoorbellError as exc:
+                with self.lock:
+                    self.last_error = str(exc)
+                log("Campainha: %s" % exc)
+            except Exception:
+                if self.stop_event.is_set():
+                    break
+                with self.lock:
+                    self.last_error = ("Falha inesperada ao falar com a "
+                                       "nuvem LiveHome. Vou tentar de novo "
+                                       "sozinho.")
+                log("Campainha: falha inesperada de conexão")
+            finally:
+                with self.lock:
+                    self.connected = False
+                    self.connecting = False
+                    self.device["online"] = False
+                self.line_sock = None
+            if self.stop_event.wait(backoff):
+                break
+            backoff = doorbell_next_backoff(backoff)
+
+    def _connect_once(self, secrets_map):
+        session_id, host, port, _check = doorbell_rest_login(secrets_map)
+        self.session_id = session_id
+        line_sock, devices, candidate = _socket_login_once(
+            host, port, secrets_map)
+        _promote_socket_candidate(candidate, secrets_map)
+        self.line_sock = line_sock
+        try:
+            device_udid = self._adopt_device(devices, secrets_map)
+            if not device_udid:
+                raise DoorbellError(
+                    "Entrei na conta secundária, mas nenhuma campainha "
+                    "aparece compartilhada com ela. Na conta proprietária, "
+                    "compartilhe a campainha com a conta secundária "
+                    "(Configurações > Compartilhar, por QR ou e-mail) e "
+                    "toque em Conectar de novo.")
+            app_udid = doorbell_app_udid(secrets_map)
+            with self.lock:
+                self.connected = True
+                self.connecting = False
+                self.last_error = ""
+            self.update_device(found=True, online=True,
+                               last_seen=datetime.now().isoformat(
+                                   timespec="seconds"))
+            log("Campainha: conectado à nuvem LiveHome")
+            line_sock.send_json({"cmd": "devices-state", "udid": app_udid})
+            line_sock.send_json({"cmd": "wakeup", "udid": app_udid,
+                                 "peer": device_udid})
+            heartbeat_sn = 0
+            next_heartbeat = time.time() + self.heartbeat_seconds
+            while not self.stop_event.is_set():
+                message = line_sock.read_json(timeout=1)
+                if time.time() >= next_heartbeat:
+                    heartbeat_sn += 1
+                    line_sock.send_json({"cmd": "heartbeat",
+                                         "udid": app_udid,
+                                         "sn": heartbeat_sn})
+                    next_heartbeat = time.time() + self.heartbeat_seconds
+                if message:
+                    self._handle_message(message, device_udid)
+        finally:
+            line_sock.close()
+            self.line_sock = None
+
+    def _adopt_device(self, devices, secrets_map):
+        known = (secrets_map.get("device_udid") or "").strip()
+        chosen = ""
+        name = ""
+        for device in devices or []:
+            if not isinstance(device, dict):
+                continue
+            udid = str(device.get("udid") or device.get("device_udid")
+                       or "").strip()
+            if not udid:
+                continue
+            if known and udid == known:
+                chosen = udid
+                name = str(device.get("name") or device.get("dev_name")
+                           or "")
+                break
+            if not chosen:
+                chosen = udid
+                name = str(device.get("name") or device.get("dev_name")
+                           or "")
+        if chosen and chosen != known:
+            doorbell_save_secret("device_udid", chosen)
+        if chosen:
+            fields = {"found": True}
+            if name:
+                fields["name_masked"] = mask_value(name)
+            self.update_device(**fields)
+        return chosen
+
+    def _handle_message(self, message, device_udid):
+        cmd = str(message.get("cmd") or "")
+        peer = str(message.get("peer") or message.get("udid") or "")
+        if cmd == "kickout-app":
+            raise DoorbellKickout(
+                "A nuvem derrubou esta sessão: alguém entrou na conta "
+                "secundária em outro lugar (celular/app). Use a conta "
+                "secundária SÓ aqui no Umbrel e a do proprietário no seu "
+                "celular. Vou esperar mais tempo antes de reconectar.")
+        if cmd in ("preview-start", "wakeup"):
+            wakeup_type = str(message.get("wakeup_type") or "").upper()
+            if wakeup_type not in ("RING", "PIR"):
+                return
+            if peer and device_udid and peer != device_udid:
+                return
+            kind = "campainha" if wakeup_type == "RING" else "movimento"
+            battery = self.device.get("battery")
+            register_doorbell_event(kind, battery=battery)
+            self.update_device(
+                online=True,
+                last_seen=datetime.now().isoformat(timespec="seconds"))
+            return
+        if cmd == "device-info":
+            info = message.get("info") if isinstance(
+                message.get("info"), dict) else message
+            fields = {"online": True,
+                      "last_seen": datetime.now().isoformat(
+                          timespec="seconds")}
+            battery = charging = None
+            if "battery_level" in info:
+                battery, charging = decode_battery_level(
+                    info.get("battery_level"))
+                fields["battery"] = battery
+                fields["charging"] = charging
+            if info.get("rssi") is not None:
+                try:
+                    fields["rssi"] = int(info["rssi"])
+                except (TypeError, ValueError):
+                    pass
+            self.update_device(**fields)
+            if battery is not None:
+                maybe_register_battery_event(battery, bool(charging))
+            return
+        if cmd == "device-properties":
+            props = message.get("properties") if isinstance(
+                message.get("properties"), dict) else message
+            fields = {"online": True,
+                      "last_seen": datetime.now().isoformat(
+                          timespec="seconds")}
+            if props.get("rssi") is not None:
+                try:
+                    fields["rssi"] = int(props["rssi"])
+                except (TypeError, ValueError):
+                    pass
+            if props.get("ssid"):
+                fields["ssid"] = str(props["ssid"])[:64]
+            firmware = props.get("firmware_ver") or props.get("firmware")
+            if firmware:
+                fields["firmware"] = str(firmware)[:64]
+            self.update_device(**fields)
+            return
+        if cmd in ("device-state", "devices-state", "device-heartbeat"):
+            online = True
+            state = message.get("state")
+            if isinstance(state, (int, float)):
+                online = bool(state)
+            elif isinstance(state, str) and state.lower() in (
+                    "offline", "off", "0", "false"):
+                online = False
+            if message.get("online") is not None:
+                online = bool(message["online"])
+            self.update_device(
+                online=online,
+                last_seen=datetime.now().isoformat(timespec="seconds"))
+            return
+
+DOORBELL = DoorbellClient()
+
+def doorbell_payload():
+    settings = get_settings()
+    secrets_map = doorbell_secrets()
+    events = doorbell_events(limit=1)
+    with DOORBELL.lock:
+        connected = DOORBELL.connected
+        connecting = DOORBELL.connecting
+        last_error = DOORBELL.last_error
+    return {
+        "configured": doorbell_configured(secrets_map),
+        "connected": connected,
+        "connecting": connecting,
+        "last_error": last_error,
+        "account_email_masked": mask_email(secrets_map.get("email")),
+        "has_password": bool(secrets_map.get("password")),
+        "has_login_key": bool(secrets_map.get("login_key")),
+        "has_socket_key": bool(secrets_map.get("socket_key")
+                               or secrets_map.get("socket_candidates")),
+        "has_qr": bool(secrets_map.get("qr")),
+        "qr_masked": mask_value(secrets_map.get("qr")),
+        "device": DOORBELL.device_payload(),
+        "settings": doorbell_settings(settings),
+        "last_event": events[0] if events else None,
+    }
+
+def doorbell_test_login():
+    secrets_map = doorbell_secrets()
+    try:
+        _session, _host, _port, check = doorbell_rest_login(secrets_map)
+    except DoorbellError as exc:
+        return {"ok": False, "message_pt": str(exc), "devices_found": 0}
+    content = check.get("content") or {}
+    devices = content.get("devices") or content.get("device_list") or []
+    found = len(devices) if isinstance(devices, list) else 0
+    return {
+        "ok": True,
+        "message_pt": ("Login da conta secundária %s funcionou. Agora "
+                       "toque em Conectar para receber os avisos da "
+                       "campainha." % mask_email(secrets_map.get("email"))),
+        "devices_found": found,
+    }
+
+def doorbell_try_accept_share():
+    """Tenta aceitar o compartilhamento do QR. O endpoint exato não é
+    público: primeiro confere se o aparelho já aparece na conta secundária
+    (compartilhado por e-mail ou QR já aceito); se não, tenta poucos
+    endpoints plausíveis e para no primeiro resultCode 0. Nunca finge
+    sucesso — recusa vira orientação clara. Log sem segredos."""
+    secrets_map = doorbell_secrets()
+    qr_code = (secrets_map.get("qr") or "").strip()
+    parsed = parse_doorbell_qr(qr_code) if qr_code else {
+        "kind": "texto", "fields": {}, "device_hint": ""}
+    hint = parsed.get("device_hint") or ""
+    try:
+        devices = doorbell_probe_devices(secrets_map)
+    except DoorbellError as exc:
+        return {"attempted": True, "ok": False, "message_pt": str(exc)}
+    visible = [str(d.get("udid") or d.get("device_udid") or "")
+               for d in devices]
+    if visible and (not hint or hint in visible):
+        return {"attempted": True, "ok": True,
+                "message_pt": ("A campainha já aparece na conta "
+                               "secundária. Conectando para receber os "
+                               "avisos.")}
+    if not qr_code:
+        return {"attempted": False, "ok": False,
+                "message_pt": ("Nenhuma campainha aparece ainda na conta "
+                               "secundária. Compartilhe da conta "
+                               "proprietária por e-mail ou envie o QR de "
+                               "compartilhamento no passo 4.")}
+    try:
+        session_id, _host, _port, _check = doorbell_rest_login(secrets_map)
+    except DoorbellError as exc:
+        return {"attempted": True, "ok": False, "message_pt": str(exc)}
+    app_udid = doorbell_app_udid(secrets_map)
+    fields = {"session_id": session_id, "username": secrets_map["email"],
+              "appSn": app_udid, "code": qr_code, "qr": qr_code}
+    for key, value in (parsed.get("fields") or {}).items():
+        fields.setdefault(key, value)
+    if hint:
+        fields.setdefault("udid", hint)
+        fields.setdefault("device_udid", hint)
+    headers = dict(_doorbell_headers(app_udid),
+                   **{"Content-Type": "application/x-www-form-urlencoded"})
+    for endpoint in ("app_group/share_device", "app_share_device",
+                     "share_device", "app_group/accept_share"):
+        try:
+            _status, payload = _doorbell_json(
+                "POST", DOORBELL_API_BASE + endpoint, headers,
+                urllib.parse.urlencode(fields).encode("utf-8"))
+        except Exception:
+            log("Campainha: tentativa de aceitar compartilhamento em %s "
+                "sem resposta" % endpoint)
+            continue
+        log("Campainha: tentativa de aceitar compartilhamento em %s -> "
+            "resultCode %s" % (endpoint, payload.get("resultCode")))
+        if _result_ok(payload):
+            return {"attempted": True, "ok": True,
+                    "message_pt": ("Compartilhamento aceito. Conectando "
+                                   "para receber os avisos da campainha.")}
+    return {
+        "attempted": True, "ok": False,
+        "message_pt": ("Não consegui aceitar o QR automaticamente (a "
+                       "nuvem recusou as tentativas). Dois caminhos que "
+                       "funcionam: 1) na conta proprietária, compartilhar "
+                       "por E-MAIL para a conta secundária; ou 2) entrar "
+                       "no LiveHome com a conta SECUNDÁRIA, escanear o QR "
+                       "do proprietário por lá, sair da conta secundária "
+                       "no celular e voltar aqui para tocar em Conectar.")}
 
 # --------------------------------------------------------------------------
 # API + interface web
@@ -2232,7 +3736,7 @@ PWA_MANIFEST = {
 }
 
 SERVICE_WORKER_JS = r"""
-const CACHE = 'cameras-shell-v1.4.3';
+const CACHE = 'cameras-shell-v1.5.0';
 const SHELL = ['/', '/manifest.webmanifest', '/icons/icon-192.png',
                '/icons/icon-512.png', '/icons/icon-maskable-512.png'];
 self.addEventListener('install', e => {
@@ -2410,7 +3914,8 @@ class Handler(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(parsed.query)
             kind_filter = (q.get("kind", [""])[0] or "").strip().lower()
             with db() as c:
-                if kind_filter in DETECTION_KINDS:
+                if kind_filter in DETECTION_KINDS + (
+                        "campainha", "movimento", "bateria"):
                     rows = [dict(r) for r in c.execute(
                         "SELECT * FROM events WHERE kind=? "
                         "ORDER BY id DESC LIMIT 200", (kind_filter,))]
@@ -2418,6 +3923,7 @@ class Handler(BaseHTTPRequestHandler):
                     rows = [dict(r) for r in c.execute(
                         "SELECT * FROM events ORDER BY id DESC LIMIT 200")]
             names = {c["id"]: c["name"] for c in get_cameras()}
+            names[0] = get_settings().get("doorbell_name") or "Campainha"
             for r in rows:
                 r["camera"] = names.get(r["camera_id"], "?")
                 r["protected"] = bool(r["protected"])
@@ -2430,6 +3936,49 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     r["box"] = None
             self.send_json(rows)
+            return
+        if path == "/api/doorbell":
+            if not self.require_auth():
+                return
+            self.send_json(doorbell_payload())
+            return
+        if path == "/api/doorbell/events":
+            if not self.require_auth():
+                return
+            q = urllib.parse.parse_qs(parsed.query)
+            try:
+                limit = int(q.get("limit", ["50"])[0])
+            except (TypeError, ValueError):
+                limit = 50
+            self.send_json(doorbell_events(limit=limit))
+            return
+        if path == "/api/doorbell/wait":
+            if not self.require_auth():
+                return
+            q = urllib.parse.parse_qs(parsed.query)
+            try:
+                since_id = int(q.get("since_id", ["0"])[0])
+            except (TypeError, ValueError):
+                since_id = 0
+            try:
+                timeout = float(q.get("timeout", ["25"])[0])
+            except (TypeError, ValueError):
+                timeout = 25
+            timeout = max(0.0, min(25.0, timeout))
+            deadline = time.time() + timeout
+            events = doorbell_events(since_id=since_id)
+            while not events and time.time() < deadline:
+                with _doorbell_cond:
+                    _doorbell_cond.wait(timeout=min(
+                        1.0, max(0.0, deadline - time.time())))
+                events = doorbell_events(since_id=since_id)
+            payload = doorbell_payload()
+            self.send_json({
+                "events": events,
+                "settings": payload["settings"],
+                "device": payload["device"],
+                "connected": payload["connected"],
+            })
             return
         if path == "/api/recordings":
             if not self.require_auth():
@@ -2508,6 +4057,215 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             with open(full, "rb") as f:
                 shutil.copyfileobj(f, self.wfile, 64 * 1024)
+            return
+        self.send_json({"error": "não encontrado"}, 404)
+
+
+    def read_raw_body(self, limit):
+        """Corpo bruto (pacote/imagem) com limite; None se estourar."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length <= 0:
+            return b""
+        if length > limit:
+            self.close_connection = True
+            return None
+        return self.rfile.read(length)
+
+    def handle_doorbell_upload(self, path):
+        if path == "/api/doorbell/package":
+            body = self.read_raw_body(DOORBELL_PACKAGE_LIMIT)
+            if body is None:
+                self.send_json({"ok": False, "found_login_key": False,
+                                "found_socket_key": False,
+                                "socket_candidates_count": 0,
+                                "message_pt": "Arquivo grande demais "
+                                "(limite de 90 MB). Envie o APK/XAPK "
+                                "oficial do LiveHome sem descompactar."}, 413)
+                return
+            if not body:
+                self.send_json({"ok": False, "found_login_key": False,
+                                "found_socket_key": False,
+                                "socket_candidates_count": 0,
+                                "message_pt": "Nenhum arquivo recebido. "
+                                "Escolha o APK/XAPK oficial do LiveHome "
+                                "baixado por você."}, 400)
+                return
+            try:
+                login_key, candidates = extract_doorbell_keys(body)
+            except DoorbellError as exc:
+                self.send_json({"ok": False, "found_login_key": False,
+                                "found_socket_key": False,
+                                "socket_candidates_count": 0,
+                                "message_pt": str(exc)})
+                return
+            except Exception:
+                self.send_json({"ok": False, "found_login_key": False,
+                                "found_socket_key": False,
+                                "socket_candidates_count": 0,
+                                "message_pt": "Não consegui ler esse pacote. "
+                                "Confira se é o APK/XAPK oficial do "
+                                "LiveHome/Aiwit, baixado por você e sem "
+                                "descompactar."})
+                return
+            if login_key:
+                doorbell_save_secret("login_key", login_key)
+            if candidates:
+                doorbell_save_secret("socket_candidates", candidates)
+                doorbell_save_secret("socket_key", candidates[0])
+            log("Campainha: chaves extraídas localmente do pacote "
+                "(login: %s, candidatas do socket: %d)"
+                % ("sim" if login_key else "não", len(candidates)))
+            if login_key and candidates:
+                message = ("Chaves encontradas e guardadas cifradas neste "
+                           "Umbrel. Se houver mais de uma candidata do "
+                           "socket, tento em ordem ao conectar e guardo a "
+                           "que funcionar. Agora teste o login da conta "
+                           "secundária.")
+            elif login_key or candidates:
+                message = ("Encontrei só parte das chaves nesse pacote. "
+                           "Tente o pacote oficial mais recente do "
+                           "LiveHome, ou cole a chave que falta no passo 3.")
+            else:
+                message = ("Não encontrei as chaves nesse pacote. Confira "
+                           "se é o app oficial LiveHome/Aiwit (não um "
+                           "atalho nem outro app) e tente a versão mais "
+                           "recente.")
+            self.send_json({
+                "ok": bool(login_key and candidates),
+                "found_login_key": bool(login_key),
+                "found_socket_key": bool(candidates),
+                "socket_candidates_count": len(candidates),
+                "message_pt": message})
+            return
+        # /api/doorbell/qr-image
+        body = self.read_raw_body(DOORBELL_QR_IMAGE_LIMIT)
+        if body is None:
+            self.send_json({"ok": False, "message_pt":
+                            "Imagem grande demais (limite de 15 MB). "
+                            "Envie um print do QR ou cole o código."}, 413)
+            return
+        if not body:
+            self.send_json({"ok": False, "message_pt":
+                            "Nenhuma imagem recebida. Envie a foto/print "
+                            "do QR ou cole o código."}, 400)
+            return
+        try:
+            code = decode_qr_image(body)
+        except DoorbellError as exc:
+            self.send_json({"ok": False, "message_pt": str(exc)})
+            return
+        self.save_doorbell_qr(code)
+
+    def save_doorbell_qr(self, code):
+        code = str(code or "").strip()
+        if not code:
+            self.send_json({"ok": False, "message_pt":
+                            "Cole o código do QR de compartilhamento ou "
+                            "envie a foto/print dele."}, 400)
+            return
+        parsed = parse_doorbell_qr(code)
+        doorbell_save_secret("qr", code)
+        doorbell_save_secret("qr_fields", parsed["fields"])
+        self.send_json({
+            "ok": True,
+            "qr_masked": mask_value(code),
+            "parsed": {"kind": parsed["kind"],
+                       "device_hint_masked": mask_value(
+                           parsed["device_hint"])},
+            "message_pt": "Código do QR guardado cifrado neste Umbrel. "
+                          "Toque em Conectar para eu aceitar o "
+                          "compartilhamento na conta secundária."})
+
+    def handle_doorbell_post(self, path, data):
+        data = data if isinstance(data, dict) else {}
+        if path == "/api/doorbell/config":
+            for field in ("email", "password", "login_key", "socket_key"):
+                value = str(data.get(field) or "").strip()
+                if value:
+                    doorbell_save_secret(field, value)
+                    if field == "socket_key":
+                        doorbell_save_secret("socket_candidates", [value])
+            new_settings = data.get("settings")
+            if isinstance(new_settings, dict):
+                picked = {k: v for k, v in new_settings.items()
+                          if k in DOORBELL_SETTINGS_KEYS}
+                for key in ("doorbell_quiet_start", "doorbell_quiet_end"):
+                    if key in picked and not re.match(
+                            r"^([01]\d|2[0-3]):[0-5]\d$",
+                            str(picked[key] or "")):
+                        self.send_json({"error": "Horário de silêncio "
+                                        "inválido: use o formato HH:MM, "
+                                        "ex.: 22:00 e 07:00."}, 400)
+                        return
+                if picked:
+                    save_settings(picked)
+                    if picked.get("doorbell_enabled") is False:
+                        DOORBELL.stop()
+                    elif picked.get("doorbell_enabled") \
+                            and doorbell_configured():
+                        DOORBELL.start()
+            self.send_json(doorbell_payload())
+            return
+        if path == "/api/doorbell/test-login":
+            self.send_json(doorbell_test_login())
+            return
+        if path == "/api/doorbell/qr":
+            self.save_doorbell_qr(data.get("code"))
+            return
+        if path == "/api/doorbell/connect":
+            save_settings({"doorbell_enabled": True})
+            payload = doorbell_payload()
+            if not payload["configured"]:
+                share = {"attempted": False, "ok": False,
+                         "message_pt": "Falta configurar: " + ", ".join(
+                             doorbell_missing_parts(doorbell_secrets()))
+                         + ". Siga os passos da aba Campainha."}
+                payload["share"] = share
+                payload["message_pt"] = share["message_pt"]
+                self.send_json(payload)
+                return
+            device_visible = bool(payload["device"].get("found")
+                                  and DOORBELL.connected)
+            if device_visible:
+                share = {"attempted": False, "ok": True,
+                         "message_pt": "A campainha já está conectada."}
+            elif payload["has_qr"] or not payload["device"].get("found"):
+                share = doorbell_try_accept_share()
+            else:
+                share = {"attempted": False, "ok": True,
+                         "message_pt": "Conectando na conta secundária."}
+            DOORBELL.start()
+            payload = doorbell_payload()
+            payload["share"] = share
+            payload["message_pt"] = share["message_pt"]
+            self.send_json(payload)
+            return
+        if path == "/api/doorbell/refresh":
+            if DOORBELL.connected and DOORBELL.refresh():
+                self.send_json(doorbell_payload())
+                return
+            if doorbell_configured():
+                save_settings({"doorbell_enabled": True})
+                DOORBELL.stop()
+                DOORBELL.start()
+            self.send_json(doorbell_payload())
+            return
+        if path == "/api/doorbell/disconnect":
+            DOORBELL.stop()
+            save_settings({"doorbell_enabled": False})
+            if data.get("erase"):
+                doorbell_erase_secrets()
+                with DOORBELL.lock:
+                    DOORBELL.last_error = ""
+                    DOORBELL.session_id = ""
+                    DOORBELL.device.update({
+                        "found": False, "name_masked": "", "battery": None,
+                        "charging": False, "rssi": None, "ssid": "",
+                        "firmware": "", "online": False, "last_seen": ""})
+            self.send_json(doorbell_payload())
             return
         self.send_json({"error": "não encontrado"}, 404)
 
@@ -2675,7 +4433,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.require_auth():
             return
+        if path in ("/api/doorbell/package", "/api/doorbell/qr-image"):
+            self.handle_doorbell_upload(path)
+            return
         data = self.read_json()
+        if path.startswith("/api/doorbell"):
+            self.handle_doorbell_post(path, data)
+            return
         m = re.match(r"^/api/cameras/(\d+)$", path)
         if m:
             cam_id = int(m.group(1))
@@ -2932,6 +4696,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <button data-tab="gravacoes" onclick="tab('gravacoes')">Gravações</button>
 <button data-tab="config" onclick="tab('config')">Configurações</button>
 <button data-tab="drive" onclick="tab('drive')">Google Drive</button>
+<button data-tab="campainha" onclick="tab('campainha')">Campainha</button>
 <button data-tab="ajuda" onclick="tab('ajuda')">Ajuda</button>
 </nav>
 <main>
@@ -2947,6 +4712,9 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <option value="pessoa">Só pessoa</option>
 <option value="carro">Só carro/moto/ônibus/caminhão</option>
 <option value="animal">Só animal</option>
+<option value="campainha">Só campainha (toque)</option>
+<option value="movimento">Só movimento na campainha</option>
+<option value="bateria">Só bateria da campainha</option>
 </select></div>
 <div id="events"></div></section>
 
@@ -2996,6 +4764,52 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 </div>
 </section>
 
+
+<section id="tab-campainha" style="display:none">
+<h2>🔔 Campainha LiveHome</h2>
+<div class="banner">O Umbrel recebe os avisos da campainha pela nuvem LiveHome usando uma <b>conta secundária</b> (outro e-mail), para quem você compartilha a campainha. Seu celular continua como <b>proprietário</b> — assim um não derruba o outro. Siga os passos na ordem, uma vez só. Senhas e códigos ficam <b>só neste Umbrel, cifrados</b> — nunca envie no chat.</div>
+<div class="card" id="doorbellState"><p>Conferindo o estado da campainha…</p></div>
+<div class="card">
+<h3>Passo 1 — Criar a conta secundária e compartilhar</h3>
+<ol>
+<li>No app <b>LiveHome</b>, saia da sua conta e crie uma <b>conta nova com outro e-mail</b> (a conta secundária). Anote e-mail e senha dela.</li>
+<li>Volte para a sua <b>conta proprietária</b> no LiveHome, abra a campainha e vá em <b>Configurações → Compartilhar</b>. Dá para compartilhar por <b>QR</b> ou por <b>e-mail</b> (até 8 contas). Compartilhar por e-mail para a conta secundária é o caminho mais simples.</li>
+<li>Se for por QR, tire um print/foto do QR — você envia no passo 4.</li>
+</ol>
+<h3>Passo 2 — Conta secundária (só aqui no painel)</h3>
+<label>E-mail da conta secundária</label><input id="db-email" autocomplete="off" placeholder="outro-email@exemplo.com">
+<label>Senha da conta secundária <span id="db-pass-state"></span></label>
+<input id="db-password" type="password" autocomplete="new-password" placeholder="senha da conta nova (não a do proprietário)">
+<p><button class="act" onclick="saveDoorbellAccount()">Salvar conta secundária</button>
+<button class="act alt" onclick="testDoorbellLogin()">Testar login</button></p>
+<h3>Passo 3 — Chaves do app (extraídas aqui, sem sair do Umbrel)</h3>
+<p>Baixe você mesmo o pacote oficial do LiveHome/Aiwit (<b>APK ou XAPK</b>) e envie aqui: eu extraio as duas chaves <b>localmente, neste Umbrel</b>, e guardo cifradas. O arquivo não é guardado nem enviado para lugar nenhum.</p>
+<label>Pacote oficial do LiveHome (APK/XAPK/DEX, até 90 MB)</label>
+<input id="db-package" type="file" accept=".apk,.xapk,.dex">
+<p><button class="act" onclick="uploadDoorbellPackage()">Enviar pacote e extrair chaves</button></p>
+<details><summary><b>Ou colar as chaves à mão</b></summary>
+<label>Chave de assinatura do login</label><input id="db-login-key" autocomplete="off">
+<label>Chave do socket</label><input id="db-socket-key" autocomplete="off">
+<p><button class="act alt" onclick="saveDoorbellKeys()">Salvar chaves coladas</button></p>
+</details>
+<h3>Passo 4 — Receber o compartilhamento</h3>
+<p>Se você compartilhou <b>por e-mail</b> no passo 1, pule direto para o botão Conectar. Se foi <b>por QR</b>, envie a foto/print do QR do proprietário ou cole o código dele:</p>
+<label>Foto/print do QR de compartilhamento (PNG/JPG, até 15 MB)</label>
+<input id="db-qr-image" type="file" accept="image/png,image/jpeg">
+<p><button class="act alt" onclick="uploadDoorbellQrImage()">Enviar imagem do QR</button></p>
+<label>Ou cole o código do QR</label><input id="db-qr-code" autocomplete="off">
+<p><button class="act alt" onclick="saveDoorbellQr()">Salvar código do QR</button></p>
+<h3>Passo 5 — Conectar</h3>
+<p><button class="act" onclick="connectDoorbell()">🔔 Conectar campainha</button>
+<button class="act alt" onclick="refreshDoorbell()">Atualizar estado</button>
+<button class="act alt" onclick="disconnectDoorbell(false)">Desconectar</button>
+<button class="act danger" onclick="disconnectDoorbell(true)">Desconectar e apagar dados</button></p>
+<p id="doorbellMsg"></p>
+</div>
+<div class="card" id="doorbellSettings"></div>
+<div class="card"><h3>Últimos avisos da campainha</h3><div id="doorbellEvents"><p>Nenhum aviso ainda.</p></div></div>
+</section>
+
 <section id="tab-ajuda" style="display:none">
 <h2>Ajuda</h2>
 <div class="card" id="appCard">
@@ -3029,6 +4843,8 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <h3>Como a detecção funciona (e o limite dela)</h3>
 <p id="modelState"><b>Modelo de detecção:</b> conferindo…</p>
 <p>Para caber na memória do Umbrel, o app analisa o vídeo leve em poucos quadros por segundo. Primeiro ele percebe <b>movimento</b>; só então um modelo leve (SSD MobileNet) confere se é <b>pessoa, carro/moto/ônibus/caminhão ou animal</b> (cachorro, gato, pássaro etc.). Em cada câmera você liga quais tipos quer e a <b>confiança mínima</b>: confiança maior = menos alerta falso, mas pode perder quem está longe. Comece com <b>pessoa ligada</b> (padrão) e ligue carro/animal só nas câmeras que veem rua ou quintal, testando um de cada vez. A detecção pode falhar com objeto longe, parcialmente escondido ou à noite. Se o modelo falhar, o app avisa aqui e volta a detectar só pessoa, do jeito antigo.</p>
+<h3>Campainha LiveHome</h3>
+<p>Na aba <b>Campainha</b> tem o passo a passo completo. Resumo: crie uma <b>conta secundária</b> no LiveHome (outro e-mail), compartilhe a campainha da conta proprietária para ela (Configurações → Compartilhar, por QR ou e-mail, até 8 contas), informe e-mail e senha da conta secundária só no painel, envie o pacote oficial do LiveHome para extrair as chaves localmente (ou cole as chaves), envie o QR se for o caso e toque em Conectar. Use a conta secundária <b>só aqui no Umbrel</b>: se entrar nela no celular, a nuvem derruba esta conexão e o painel avisa. Sem assinatura/clipe no LiveHome, o aviso chega sem foto — o histórico mostra isso com clareza. Horário de silêncio e liga/desliga nunca apagam o histórico.</p>
 <h3>Conectar o Google Drive</h3>
 <p>Use o <b>assistente fácil</b> na aba <b>Google Drive</b>: ele mostra 4 passos com links diretos para criar sua chave gratuita no Google Cloud (uma única vez), você cola o ID e a chave secreta só no painel, autoriza na tela do Google e cola de volta o endereço da página final. Não precisa instalar nada no computador nem usar terminal. A chave compartilhada antiga do rclone bateu o limite de login do Google, por isso a chave precisa ser sua. Nunca envie senha, chave ou código no chat nem para ninguém.</p>
 <h3>Segurança</h3>
@@ -3072,9 +4888,10 @@ async function doLogin(){
 }
 function tab(name){
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.tab===name));
-  ['cameras','eventos','gravacoes','config','drive','ajuda'].forEach(t=>
+  ['cameras','eventos','gravacoes','config','drive','campainha','ajuda'].forEach(t=>
     $('tab-'+t).style.display=t===name?'block':'none');
   if(name==='eventos')loadEvents();
+  if(name==='campainha')loadDoorbell();
   if(name==='gravacoes')loadRecordings();
 }
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
@@ -3179,7 +4996,7 @@ function closeLive(){$('live').style.display='none';$('liveImg').src='';
   if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});}
 function liveFullscreen(){const el=$('live');
   if(el.requestFullscreen)el.requestFullscreen().catch(()=>{});}
-const KIND_ICON={pessoa:'🧍',carro:'🚗',animal:'🐶'};
+const KIND_ICON={pessoa:'🧍',carro:'🚗',animal:'🐶',campainha:'🔔',movimento:'🚶',bateria:'🔋'};
 async function loadEvents(){
   const f=$('eventFilter')?$('eventFilter').value:'';
   const rows=await api('/api/events'+(f?'?kind='+f:''));
@@ -3188,11 +5005,13 @@ async function loadEvents(){
     <b>${esc(e.camera)}</b> • ${esc(e.created_at.replace('T',' '))}
     ${e.snapshot?`<p><img class="snap" src="/api/file?path=${encodeURIComponent(e.snapshot)}"></p>`:''}
     <p><small>Drive: ${esc(e.drive_status)}${e.drive_error?' — '+esc(e.drive_error):''}</small></p>
+    ${e.photo_note?`<p><small>${esc(e.photo_note)}</small></p>`:''}
+    ${e.battery!==null&&e.battery!==undefined?`<p><small>Bateria: ${e.battery}%</small></p>`:''}
     ${e.clip?`<div class="row">
       <a href="/api/file?path=${encodeURIComponent(e.clip)}"><button class="act">▶ Ver clipe</button></a>
       <a href="/api/file?path=${encodeURIComponent(e.clip)}&download=1"><button class="act alt">Baixar</button></a>
       <button class="act alt" onclick="protect('${e.clip}',${e.protected?'false':'true'})">${e.protected?'🔒 Protegido (toque p/ liberar)':'Proteger clipe'}</button>
-    </div>`:'<p><small>Clipe ainda sendo montado ou gravação de evento desligada.</small></p>'}
+    </div>`:(e.camera_id===0?'':'<p><small>Clipe ainda sendo montado ou gravação de evento desligada.</small></p>')}
     </div>`).join(''):'<div class="card">Nenhum alerta desse tipo ainda.</div>';
 }
 async function loadRecordings(){
@@ -3313,6 +5132,165 @@ async function retryDrive(){
   await api('/api/drive/retry',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   $('driveMsg').textContent='Pendentes serão reenviados em até 1 minuto.';
 }
+
+// ---- Campainha LiveHome ----
+let doorbellData=null;
+function doorbellMsg(text){const el=$('doorbellMsg');if(el)el.textContent=text||'';}
+async function loadDoorbell(){
+  try{
+    doorbellData=await api('/api/doorbell');
+    renderDoorbell();
+    const rows=await api('/api/doorbell/events?limit=20');
+    $('doorbellEvents').innerHTML=rows.length?rows.map(e=>`
+      <div class="card"><b>${KIND_ICON[e.kind]||'🔔'} ${esc(e.label)}</b> • ${esc(String(e.created_at).replace('T',' '))}
+      ${e.snapshot?`<p><img class="snap" src="/api/file?path=${encodeURIComponent(e.snapshot)}"></p>`:''}
+      ${e.photo_note?`<p><small>${esc(e.photo_note)}</small></p>`:''}
+      ${e.battery!==null&&e.battery!==undefined?`<p><small>Bateria: ${e.battery}%</small></p>`:''}
+      <p><small>Drive: ${esc(e.drive_status)}${e.drive_error?' — '+esc(e.drive_error):''}</small></p></div>`).join('')
+      :'<p>Nenhum aviso ainda. Aperte a campainha para testar depois de conectar.</p>';
+  }catch(e){doorbellMsg(e.message);}
+}
+function renderDoorbell(){
+  const d=doorbellData;if(!d)return;
+  const dev=d.device||{},s=d.settings||{};
+  const state=d.connected?'✅ Conectada à nuvem LiveHome'
+    :(d.connecting?'⏳ Conectando…':(s.doorbell_enabled?'⚠ Ligada, mas desconectada':'Desligada'));
+  $('doorbellState').innerHTML=`
+    <h3>${esc(s.doorbell_name||'Campainha')} — ${state}</h3>
+    ${d.last_error?`<div class="banner">⚠ ${esc(d.last_error)}</div>`:''}
+    <p><small>
+    Conta secundária: ${d.account_email_masked?esc(d.account_email_masked):'não informada'} •
+    Senha: ${d.has_password?'salva':'falta'} •
+    Chave de login: ${d.has_login_key?'salva':'falta'} •
+    Chave do socket: ${d.has_socket_key?'salva':'falta'} •
+    QR: ${d.has_qr?('salvo ('+esc(d.qr_masked)+')'):'não enviado'}<br>
+    Aparelho: ${dev.found?'encontrado na conta secundária':'ainda não aparece na conta secundária'} •
+    ${dev.online?'online':'offline'}${dev.last_seen?' • visto por último '+esc(String(dev.last_seen).replace('T',' ')):''}<br>
+    Bateria: ${dev.battery===null||dev.battery===undefined?'—':dev.battery+'%'}${dev.charging?' (carregando)':''} •
+    Wi-Fi: ${dev.ssid?esc(dev.ssid):'—'}${dev.rssi!==null&&dev.rssi!==undefined?' ('+dev.rssi+' dBm)':''} •
+    Firmware: ${dev.firmware?esc(dev.firmware):'—'}
+    ${d.last_event?`<br>Último aviso: ${esc(d.last_event.label)} em ${esc(String(d.last_event.created_at).replace('T',' '))}`:''}
+    </small></p>`;
+  $('db-pass-state').textContent=d.has_password?'(já salva; deixe em branco para manter)':'';
+  $('doorbellSettings').innerHTML=`
+    <h3>Opções da campainha</h3>
+    <p><small>Desligar qualquer opção não apaga o que já foi configurado nem o histórico.</small></p>
+    ${switchRow('Campainha ligada (receber avisos)','db-enabled',s.doorbell_enabled)}
+    <label>Nome da campainha</label><input id="db-name" value="${esc(s.doorbell_name||'Campainha')}">
+    ${switchRow('Celular toca quando apertam a campainha','db-call',s.doorbell_call_enabled)}
+    ${switchRow('Alertar movimento na campainha','db-motion',s.doorbell_motion_alert)}
+    ${switchRow('Guardar foto do aviso (quando a nuvem devolve)','db-photos',s.doorbell_save_photos)}
+    ${switchRow('Enviar foto da campainha para o Google Drive','db-drive',s.doorbell_drive_enabled)}
+    ${switchRow('Avisar bateria baixa','db-battery-alert',s.doorbell_battery_alert)}
+    <label>Avisar quando a bateria cair para (%)</label>
+    <input id="db-battery-limit" type="number" min="1" max="100" value="${s.doorbell_battery_limit}">
+    ${switchRow('Horário de silêncio (não toca/alerta, mas registra)','db-quiet',s.doorbell_quiet_enabled)}
+    <label>Silêncio começa (HH:MM)</label><input id="db-quiet-start" value="${esc(s.doorbell_quiet_start||'22:00')}">
+    <label>Silêncio termina (HH:MM)</label><input id="db-quiet-end" value="${esc(s.doorbell_quiet_end||'07:00')}">
+    <p><button class="act" onclick="saveDoorbellSettings()">Salvar opções da campainha</button></p>`;
+}
+async function saveDoorbellAccount(){
+  try{
+    doorbellData=await api('/api/doorbell/config',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({email:$('db-email').value,password:$('db-password').value})});
+    $('db-password').value='';renderDoorbell();
+    doorbellMsg('Conta secundária salva cifrada neste Umbrel ✅ Agora o passo 3 (chaves), se ainda não fez.');
+  }catch(e){doorbellMsg(e.message);}
+}
+async function saveDoorbellKeys(){
+  try{
+    doorbellData=await api('/api/doorbell/config',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({login_key:$('db-login-key').value,socket_key:$('db-socket-key').value})});
+    $('db-login-key').value='';$('db-socket-key').value='';renderDoorbell();
+    doorbellMsg('Chaves salvas cifradas neste Umbrel ✅ Teste o login da conta secundária.');
+  }catch(e){doorbellMsg(e.message);}
+}
+async function testDoorbellLogin(){
+  doorbellMsg('Testando o login da conta secundária…');
+  try{
+    const r=await api('/api/doorbell/test-login',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:'{}'});
+    doorbellMsg((r.ok?'✅ ':'⚠ ')+r.message_pt);
+  }catch(e){doorbellMsg(e.message);}
+}
+async function uploadDoorbellPackage(){
+  const file=$('db-package').files[0];
+  if(!file){doorbellMsg('Escolha primeiro o arquivo APK/XAPK oficial do LiveHome.');return;}
+  doorbellMsg('Enviando o pacote e extraindo as chaves aqui no Umbrel…');
+  try{
+    const r=await api('/api/doorbell/package',{method:'POST',
+      headers:{'Content-Type':'application/octet-stream'},body:file});
+    doorbellMsg((r.ok?'✅ ':'⚠ ')+r.message_pt);loadDoorbell();
+  }catch(e){doorbellMsg(e.message);}
+}
+async function saveDoorbellQr(){
+  try{
+    const r=await api('/api/doorbell/qr',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({code:$('db-qr-code').value})});
+    $('db-qr-code').value='';doorbellMsg('✅ '+r.message_pt);loadDoorbell();
+  }catch(e){doorbellMsg(e.message);}
+}
+async function uploadDoorbellQrImage(){
+  const file=$('db-qr-image').files[0];
+  if(!file){doorbellMsg('Escolha primeiro a foto/print do QR.');return;}
+  doorbellMsg('Lendo o QR da imagem aqui no Umbrel…');
+  try{
+    const r=await api('/api/doorbell/qr-image',{method:'POST',
+      headers:{'Content-Type':file.type||'application/octet-stream'},body:file});
+    doorbellMsg('✅ '+r.message_pt);loadDoorbell();
+  }catch(e){doorbellMsg(e.message);}
+}
+async function connectDoorbell(){
+  doorbellMsg('Conectando na conta secundária e procurando a campainha…');
+  try{
+    doorbellData=await api('/api/doorbell/connect',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:'{}'});
+    renderDoorbell();
+    doorbellMsg(doorbellData.message_pt||'Conectando… atualize o estado em alguns segundos.');
+    setTimeout(loadDoorbell,4000);
+  }catch(e){doorbellMsg(e.message);}
+}
+async function refreshDoorbell(){
+  try{
+    doorbellData=await api('/api/doorbell/refresh',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:'{}'});
+    renderDoorbell();doorbellMsg('Pedi o estado atual à campainha; atualize em alguns segundos.');
+    setTimeout(loadDoorbell,3000);
+  }catch(e){doorbellMsg(e.message);}
+}
+async function disconnectDoorbell(erase){
+  if(erase&&!confirm('Desconectar e APAGAR e-mail, senha, chaves e QR guardados? O histórico de avisos fica.'))return;
+  try{
+    doorbellData=await api('/api/doorbell/disconnect',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({erase:!!erase})});
+    renderDoorbell();
+    doorbellMsg(erase?'Desconectado e dados apagados. O histórico de avisos continua.':'Desconectado. Suas configurações continuam guardadas.');
+  }catch(e){doorbellMsg(e.message);}
+}
+async function saveDoorbellSettings(){
+  try{
+    doorbellData=await api('/api/doorbell/config',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({settings:{
+        doorbell_enabled:$('db-enabled').checked,
+        doorbell_name:$('db-name').value,
+        doorbell_call_enabled:$('db-call').checked,
+        doorbell_motion_alert:$('db-motion').checked,
+        doorbell_save_photos:$('db-photos').checked,
+        doorbell_drive_enabled:$('db-drive').checked,
+        doorbell_battery_alert:$('db-battery-alert').checked,
+        doorbell_battery_limit:Number($('db-battery-limit').value),
+        doorbell_quiet_enabled:$('db-quiet').checked,
+        doorbell_quiet_start:$('db-quiet-start').value,
+        doorbell_quiet_end:$('db-quiet-end').value}})});
+    renderDoorbell();doorbellMsg('Opções da campainha salvas ✅');
+  }catch(e){doorbellMsg(e.message);}
+}
+
 async function loadStatus(){
   const st=await api('/api/status');
   if(st.detection_model){$('modelState').innerHTML='<b>Modelo de detecção:</b> '+esc(st.detection_model.message);}
@@ -3386,7 +5364,7 @@ async function setNotify(on){
   }
   renderNotifyState();startNotifyPolling();
 }
-const NOTIFY_ICON={pessoa:'🧍',carro:'🚗',animal:'🐶'};
+const NOTIFY_ICON={pessoa:'🧍',carro:'🚗',animal:'🐶',campainha:'🔔',movimento:'🚶',bateria:'🔋'};
 async function pollEvents(){
   if(!notifyOn())return;
   let rows;try{rows=await api('/api/events');}catch(e){return;}
@@ -3425,7 +5403,7 @@ renderPwaState();renderNotifyState();
   if(!st.authed){showLogin();return;}
   loadAll();startNotifyPolling();
   const h=(location.hash||'').replace('#','');
-  if(['cameras','eventos','gravacoes','config','drive','ajuda'].includes(h))tab(h);
+  if(['cameras','eventos','gravacoes','config','drive','campainha','ajuda'].includes(h))tab(h);
 })();
 </script>
 </body>
@@ -3440,6 +5418,8 @@ def main():
     threading.Thread(target=rediscovery_monitor_loop, daemon=True).start()
     for cam_id in range(1, 6):
         threading.Thread(target=detection_loop, args=(cam_id,), daemon=True).start()
+    if get_settings().get("doorbell_enabled") and doorbell_configured():
+        DOORBELL.start()
     def shutdown(signum, _frame):
         with workers.lock:
             for key in list(workers.procs):
