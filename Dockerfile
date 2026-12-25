@@ -9,6 +9,8 @@ WORKDIR /app
 COPY app/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY app/server.py /app/server.py
+# Ícones do app instalável (PWA) servidos pelo painel.
+COPY app/icons /app/icons
 # Modelo SSD MobileNet COCO (pessoa/carro/animal); ver app/models/README-MODELO.md
 # O .pb (29 MB) NÃO fica no repositório (upload web do GitHub recusa >25 MB):
 # baixa na build da fonte oficial e confere o SHA-256 registrado no README.
