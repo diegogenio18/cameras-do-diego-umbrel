@@ -2,7 +2,7 @@ manifestVersion: 1
 id: diego-cameras
 category: networking
 name: Câmeras do Diego
-version: "1.5.0"
+version: "1.5.1"
 tagline: "Suas câmeras Yoosee e a campainha LiveHome: alertas, gravações e Google Drive"
 icon: "https://raw.githubusercontent.com/diegogenio18/cameras-do-diego-umbrel/main/diego-cameras/icon.png"
 description: >-
@@ -15,6 +15,12 @@ description: >-
   horário de silêncio e aviso rápido para o APK). Todas as opções são
   ajustáveis no painel, em português.
 releaseNotes: >-
+  v1.5.1: corrige a extração das chaves da campainha para a variante
+  Kement (com.eken.kement) do LiveHome: lê APK/XAPK/APKS/APKM/ZIP com
+  APKs e splits em qualquer pasta, aceita vários arquivos de uma vez,
+  guarda candidatas das duas chaves e tenta em ordem no login/conexão,
+  e mostra diagnóstico do pacote em português. Dados, senha, câmeras,
+  gravações e a conexão do Drive são mantidos.
   v1.5.0: campainha LiveHome/EKEN integrada na aba Campainha do painel, com
   assistente passo a passo em português: conta secundária compartilhada da
   conta proprietária (QR ou e-mail), chaves extraídas localmente do pacote
