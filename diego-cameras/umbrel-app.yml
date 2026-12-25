@@ -2,20 +2,21 @@ manifestVersion: 1
 id: diego-cameras
 category: networking
 name: Câmeras do Diego
-version: "1.3.1"
-tagline: "Suas câmeras Yoosee com alerta de pessoa, gravações e Google Drive"
+version: "1.4.0"
+tagline: "Suas câmeras Yoosee com alerta de pessoa, carro e animal, gravações e Google Drive"
 description: >-
-  Recebe as câmeras Yoosee pela Conexão NVR (RTSP), detecta pessoa de forma
-  leve, grava só eventos e/ou 24 horas com liga/desliga por câmera, controla
+  Recebe as câmeras Yoosee pela Conexão NVR (RTSP), detecta pessoa, carro e
+  animal de forma leve (liga/desliga e confiança mínima por câmera), grava
+  só eventos e/ou 24 horas com liga/desliga por câmera, controla
   o limite de espaço e envia os alertas ao Google Drive pelo rclone.
   Todas as opções são ajustáveis no painel, em português.
 releaseNotes: >-
-  v1.3.1: apoio ao novo app do celular — grade com as 5 câmeras ao
-  vivo em qualidade leve, estado online de cada câmera no status e
-  tentativa de girar a câmera pelo ONVIF (só funciona se a câmera
-  aceitar; quando não aceita, o app avisa com honestidade, sem
-  fingir). Falar pela câmera segue sem promessa: o teste só confirma
-  se ela anuncia saída de áudio. Dados, senha e câmeras são mantidos.
+  v1.4.0: agora detecta pessoa, carro/moto/ônibus/caminhão e animal, com
+  liga/desliga e confiança mínima por câmera (padrão: só pessoa, como
+  antes). Foto do alerta com quadradinho e nome do que foi detectado,
+  filtro de alertas por tipo e escolha de quais tipos vão para o Google
+  Drive (padrão: só pessoa). Dados, senha, câmeras, gravações e a conexão
+  do Drive são mantidos.
 developer: Diego
 website: "https://github.com/diegogenio18/cameras-do-diego-umbrel"
 dependencies: []
