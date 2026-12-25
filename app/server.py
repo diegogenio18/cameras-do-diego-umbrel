@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Câmeras do Diego — app completo para o Umbrel (v1.3.1).
+"""Câmeras do Diego — app completo para o Umbrel (v1.4.0).
 
-Recebe as 5 câmeras Yoosee via RTSP (Conexão NVR), detecta pessoa de forma
-leve (movimento acorda a análise; OpenCV HOG confirma), grava eventos e/ou
+Recebe as 5 câmeras Yoosee via RTSP (Conexão NVR), detecta pessoa, carro e
+animal de forma leve (movimento acorda a análise; SSD MobileNet v1 COCO no
+OpenCV DNN confirma, com HOG de reserva só para pessoa), grava eventos e/ou
 24 horas com ffmpeg sem recodificar, controla cota de espaço e envia clipes
 ao Google Drive via rclone quando configurado pelo próprio Diego.
+
+v1.4.0: detecção pessoa/carro/animal com liga/desliga e confiança mínima por
+câmera, tipo/rótulo/confiança/caixa em cada evento, foto do alerta com o
+quadradinho desenhado, filtro de alertas por tipo no painel e escolha de
+quais tipos de alerta vão para o Google Drive. Migração de banco só aditiva:
+câmeras, configurações, gravações e eventos antigos são preservados
+(evento antigo = pessoa).
 
 v1.1: se o IP de uma câmera mudar (sem reserva no roteador), o app procura
 a câmera de novo na sub-rede local e confirma a identidade pelas
@@ -40,7 +48,7 @@ from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8765"))
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -129,6 +137,10 @@ def init_db():
             area TEXT NOT NULL DEFAULT 'tela',
             sensitivity TEXT NOT NULL DEFAULT 'media',
             retention_days INTEGER NOT NULL DEFAULT 15,
+            detect_person INTEGER NOT NULL DEFAULT 1,
+            detect_vehicle INTEGER NOT NULL DEFAULT 0,
+            detect_animal INTEGER NOT NULL DEFAULT 0,
+            detect_confidence REAL NOT NULL DEFAULT 0.5,
             device_id TEXT NOT NULL DEFAULT '',
             ip_updated_at TEXT NOT NULL DEFAULT '',
             ip_notice TEXT NOT NULL DEFAULT ''
@@ -142,7 +154,11 @@ def init_db():
             clip TEXT NOT NULL DEFAULT '',
             protected INTEGER NOT NULL DEFAULT 0,
             drive_status TEXT NOT NULL DEFAULT 'nao-enfileirado',
-            drive_error TEXT NOT NULL DEFAULT ''
+            drive_error TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'pessoa',
+            label TEXT NOT NULL DEFAULT 'Pessoa',
+            confidence REAL NOT NULL DEFAULT 0,
+            box TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS recordings_meta(
             path TEXT PRIMARY KEY,
@@ -157,6 +173,24 @@ def init_db():
         for column in ("device_id", "ip_updated_at", "ip_notice"):
             if column not in existing:
                 c.execute("ALTER TABLE cameras ADD COLUMN %s TEXT NOT NULL DEFAULT ''" % column)
+        # Migração v1.4.0 (aditiva): tipos de detecção por câmera e
+        # tipo/rótulo/confiança/caixa do evento. Padrões preservam o
+        # comportamento antigo: só pessoa ligada, evento antigo = pessoa.
+        for column, ddl in (
+                ("detect_person", "INTEGER NOT NULL DEFAULT 1"),
+                ("detect_vehicle", "INTEGER NOT NULL DEFAULT 0"),
+                ("detect_animal", "INTEGER NOT NULL DEFAULT 0"),
+                ("detect_confidence", "REAL NOT NULL DEFAULT 0.5")):
+            if column not in existing:
+                c.execute("ALTER TABLE cameras ADD COLUMN %s %s" % (column, ddl))
+        existing_events = {r[1] for r in c.execute("PRAGMA table_info(events)")}
+        for column, ddl in (
+                ("kind", "TEXT NOT NULL DEFAULT 'pessoa'"),
+                ("label", "TEXT NOT NULL DEFAULT 'Pessoa'"),
+                ("confidence", "REAL NOT NULL DEFAULT 0"),
+                ("box", "TEXT NOT NULL DEFAULT ''")):
+            if column not in existing_events:
+                c.execute("ALTER TABLE events ADD COLUMN %s %s" % (column, ddl))
         # Padrão seguro: testar 1 câmera antes de expandir para as 5.
         for i in range(1, 6):
             first = 1 if i == 1 else 0
@@ -183,6 +217,9 @@ DEFAULT_SETTINGS = {
     "drive_folder": "Cameras do Diego",
     "drive_delete_local_after": False,
     "drive_retention_days": 0,        # 0 = não apagar do Drive
+    "drive_browse_enabled": True,     # ver vídeos do Drive no app/painel
+    "drive_browse_limit": 200,        # máx. de vídeos listados do Drive
+    "drive_send_kinds": "pessoa",     # pessoa | todos | nenhum (tipos de alerta)
     "events_per_day_estimate": 100,
     "auto_rediscover": True,          # achar a câmera sozinho se o IP mudar
     "rediscover_interval_minutes": 10,
@@ -197,14 +234,19 @@ def get_settings():
                     out[row["key"]] = json.loads(row["value"])
                 except Exception:
                     pass
+    if out.get("drive_send_kinds") not in ("pessoa", "todos", "nenhum"):
+        out["drive_send_kinds"] = "pessoa"
     return out
 
 def save_settings(data):
     with _db_lock, db() as c:
         for k, v in data.items():
-            if k in DEFAULT_SETTINGS:
-                c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
-                          (k, json.dumps(v)))
+            if k not in DEFAULT_SETTINGS:
+                continue
+            if k == "drive_send_kinds" and v not in ("pessoa", "todos", "nenhum"):
+                continue
+            c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                      (k, json.dumps(v)))
 
 def get_cameras():
     with db() as c:
@@ -221,6 +263,14 @@ def public_camera(cam):
     out["configured"] = bool((cam.get("host") or "").strip())
     for k in ("alert", "rec_event", "rec24"):
         out[k] = bool(out[k])
+    out["detect_person"] = bool(out.get("detect_person", 1))
+    out["detect_vehicle"] = bool(out.get("detect_vehicle", 0))
+    out["detect_animal"] = bool(out.get("detect_animal", 0))
+    try:
+        out["detect_confidence"] = min(0.95, max(0.1,
+                                       float(out.get("detect_confidence", 0.5))))
+    except (TypeError, ValueError):
+        out["detect_confidence"] = 0.5
     return out
 
 # --------------------------------------------------------------------------
@@ -463,7 +513,14 @@ def supervisor_loop():
         time.sleep(10)
 
 # --------------------------------------------------------------------------
-# Detecção de pessoa: movimento acorda, HOG confirma
+# Detecção pessoa/carro/animal: movimento acorda, modelo confirma (v1.4.0)
+#
+# Modelo leve real: SSD MobileNet v1 COCO (300x300) no OpenCV DNN, pesos em
+# app/models/ (fonte e licença em app/models/README-MODELO.md). O OpenCV DNN
+# não é thread-safe: uma rede só, protegida por lock (o semáforo de câmeras
+# detectando ao mesmo tempo continua valendo por cima disso). Se o modelo
+# faltar ou falhar, cai para o HOG antigo (só pessoa) e o painel avisa —
+# nunca quebra o app.
 # --------------------------------------------------------------------------
 try:
     import cv2
@@ -490,27 +547,233 @@ SENSITIVITY = {
     "alta": (0.003, 0.0, 1.03),
 }
 
+# IDs de classe do COCO (modelo SSD MobileNet v1 COCO) -> (tipo, rótulo pt)
+COCO_KINDS = {
+    1: ("pessoa", "Pessoa"),
+    3: ("carro", "Carro"),
+    4: ("carro", "Moto"),
+    6: ("carro", "Ônibus"),
+    8: ("carro", "Caminhão"),
+    16: ("animal", "Pássaro"),
+    17: ("animal", "Gato"),
+    18: ("animal", "Cachorro"),
+    19: ("animal", "Cavalo"),
+    20: ("animal", "Ovelha"),
+    21: ("animal", "Vaca"),
+    22: ("animal", "Elefante"),
+    23: ("animal", "Urso"),
+    24: ("animal", "Zebra"),
+    25: ("animal", "Girafa"),
+}
+KIND_CAMERA_FIELD = {"pessoa": "detect_person", "carro": "detect_vehicle",
+                     "animal": "detect_animal"}
+KIND_DEFAULT_ON = {"pessoa": True, "carro": False, "animal": False}
+DETECTION_KINDS = ("pessoa", "carro", "animal")
+
+def kind_enabled(cam, kind):
+    field = KIND_CAMERA_FIELD[kind]
+    value = cam.get(field)
+    if value is None:
+        return KIND_DEFAULT_ON[kind]
+    return bool(value)
+
+def camera_confidence(cam):
+    try:
+        return min(0.95, max(0.1, float(cam.get("detect_confidence", 0.5))))
+    except (TypeError, ValueError):
+        return 0.5
+
+def crop_bounds(area):
+    """Faixa vertical da área de detecção, em fração da altura (y0, y1)."""
+    if area == "centro":
+        return 0.25, 0.75
+    if area == "baixo":
+        return 0.5, 1.0
+    if area == "cima":
+        return 0.0, 0.5
+    return 0.0, 1.0
+
 def crop_area(frame, area):
     h = frame.shape[0]
-    if area == "centro":
-        return frame[h // 4: 3 * h // 4, :]
-    if area == "baixo":
-        return frame[h // 2:, :]
-    if area == "cima":
-        return frame[: h // 2, :]
-    return frame
+    y0, y1 = crop_bounds(area)
+    return frame[int(h * y0):int(h * y1) or h, :]
 
-def detect_person(frame_gray, cam):
-    """Retorna True se o HOG encontrar uma pessoa. Movimento sozinho não conta."""
+def filter_detections(raw, cam):
+    """Filtra detecções cruas do modelo pelas opções da câmera.
+
+    raw: iterável de dicts {class_id, confidence, box:[x,y,w,h] normalizado
+    na imagem inteira}. Devolve só os tipos ligados na câmera e acima da
+    confiança mínima dela, maior confiança primeiro, no formato do evento:
+    {kind, label, confidence, box}."""
+    minimum = camera_confidence(cam)
+    out = []
+    for det in raw:
+        mapped = COCO_KINDS.get(int(det.get("class_id", 0)))
+        if not mapped:
+            continue
+        kind, label = mapped
+        confidence = float(det.get("confidence") or 0)
+        if confidence < minimum or not kind_enabled(cam, kind):
+            continue
+        box = det.get("box")
+        if box:
+            x, y, w, h = [float(v) for v in box]
+            x = min(max(x, 0.0), 1.0)
+            y = min(max(y, 0.0), 1.0)
+            w = min(max(w, 0.0), 1.0 - x)
+            h = min(max(h, 0.0), 1.0 - y)
+            box = [round(x, 4), round(y, 4), round(w, 4), round(h, 4)]
+        out.append({"kind": kind, "label": label,
+                    "confidence": round(min(max(confidence, 0.0), 1.0), 4),
+                    "box": box})
+    out.sort(key=lambda d: d["confidence"], reverse=True)
+    return out
+
+# --- Modelo DNN (SSD MobileNet v1 COCO) -----------------------------------
+MODEL_DIR = os.environ.get(
+    "DETECTION_MODEL_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"))
+MODEL_PB = "ssd_mobilenet_v1_coco_frozen_inference_graph.pb"
+MODEL_PBTXT = "ssd_mobilenet_v1_coco.pbtxt"
+MODEL_INPUT = 300
+
+_dnn = None
+_dnn_lock = threading.Lock()
+_dnn_state = {"tried": False, "ok": False, "error": ""}
+
+def _load_dnn():
+    """Carrega a rede uma vez. Devolve a rede ou None (reserva HOG)."""
+    global _dnn
+    with _dnn_lock:
+        if _dnn_state["tried"]:
+            return _dnn
+        _dnn_state["tried"] = True
+        if not HAS_CV2:
+            _dnn_state["error"] = "OpenCV não disponível"
+            return None
+        pb = os.path.join(MODEL_DIR, MODEL_PB)
+        pbtxt = os.path.join(MODEL_DIR, MODEL_PBTXT)
+        if not (os.path.isfile(pb) and os.path.isfile(pbtxt)):
+            _dnn_state["error"] = "arquivos do modelo não encontrados"
+            log("Detecção: modelo não encontrado em %s; usando reserva "
+                "HOG (só pessoa)" % MODEL_DIR)
+            return None
+        try:
+            # Container tem 2 CPUs: não deixar o OpenCV abrir threads demais.
+            cv2.setNumThreads(2)
+            net = cv2.dnn.readNetFromTensorflow(pb, pbtxt)
+            net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+            _dnn = net
+            _dnn_state["ok"] = True
+            log("Detecção: modelo SSD MobileNet COCO carregado "
+                "(pessoa/carro/animal)")
+        except Exception as exc:
+            _dnn = None
+            _dnn_state["error"] = str(exc)[:200]
+            log("Detecção: modelo falhou ao carregar (%s); usando reserva "
+                "HOG (só pessoa)" % exc)
+        return _dnn
+
+def detection_model_status():
+    """Estado do modelo para o painel/API (sem carregar à toa no import:
+    a primeira chamada carrega, o que leva menos de 1 s)."""
+    _load_dnn()
+    return {
+        "available": bool(_dnn_state["ok"]),
+        "name": "SSD MobileNet v1 COCO (300x300)",
+        "fallback": None if _dnn_state["ok"] else "hog-pessoa",
+        "error": _dnn_state["error"],
+        "message": ("Modelo de pessoa/carro/animal ativo."
+                    if _dnn_state["ok"] else
+                    "Modelo de pessoa/carro/animal indisponível (%s). "
+                    "Detectando só pessoa, do jeito antigo (HOG)."
+                    % (_dnn_state["error"] or "erro desconhecido")),
+    }
+
+def _dnn_raw_detections(frame_bgr, cam):
+    """Roda o modelo no recorte da área; caixas já na imagem inteira."""
+    net = _load_dnn()
+    if net is None:
+        return None
+    region = crop_area(frame_bgr, cam.get("area") or "tela")
+    y0, y1 = crop_bounds(cam.get("area") or "tela")
+    blob = cv2.dnn.blobFromImage(region, size=(MODEL_INPUT, MODEL_INPUT),
+                                 swapRB=True, crop=False)
+    with _dnn_lock:  # DNN não é thread-safe
+        net.setInput(blob)
+        out = net.forward()
+    raw = []
+    for det in out[0, 0]:
+        confidence = float(det[2])
+        if confidence <= 0:
+            continue
+        x_min, y_min, x_max, y_max = [float(v) for v in det[3:7]]
+        raw.append({
+            "class_id": int(det[1]),
+            "confidence": confidence,
+            "box": [x_min, y0 + y_min * (y1 - y0),
+                    x_max - x_min, (y_max - y_min) * (y1 - y0)],
+        })
+    return raw
+
+def _hog_person_detection(frame_gray, cam):
+    """Reserva antiga: HOG só enxerga pessoa. Devolve detecção ou None."""
     hog = get_hog()
     if hog is None:
-        return False
-    _, hit, scale = SENSITIVITY.get(cam.get("sensitivity") or "media", SENSITIVITY["media"])
+        return None
+    _, hit, scale = SENSITIVITY.get(cam.get("sensitivity") or "media",
+                                    SENSITIVITY["media"])
     region = crop_area(frame_gray, cam.get("area") or "tela")
-    rects, _weights = hog.detectMultiScale(
+    y0, y1 = crop_bounds(cam.get("area") or "tela")
+    rects, weights = hog.detectMultiScale(
         region, winStride=(8, 8), padding=(8, 8), scale=scale,
         hitThreshold=hit, groupThreshold=2)
-    return len(rects) > 0
+    if len(rects) == 0:
+        return None
+    best = int(np.argmax(weights)) if len(weights) else 0
+    x, y, w, h = [float(v) for v in rects[best]]
+    rh, rw = region.shape[:2]
+    weight = float(weights[best]) if len(weights) else 0.5
+    # Peso do HOG não é probabilidade; converte de forma suave só para
+    # exibição/ordenação (o painel mostra como confiança aproximada).
+    confidence = 1.0 / (1.0 + float(np.exp(-weight)))
+    return {"kind": "pessoa", "label": "Pessoa",
+            "confidence": round(confidence, 4),
+            "box": [round(x / rw, 4), round(y0 + (y / rh) * (y1 - y0), 4),
+                    round(w / rw, 4), round((h / rh) * (y1 - y0), 4)]}
+
+def detect_objects(frame_bgr, cam):
+    """Detecções dos tipos ligados na câmera, maior confiança primeiro.
+
+    frame_bgr: quadro colorido (numpy HxWx3). Sem modelo: reserva HOG,
+    só pessoa (e só se pessoa estiver ligada na câmera)."""
+    if not HAS_CV2 or frame_bgr is None:
+        return []
+    if not any(kind_enabled(cam, k) for k in DETECTION_KINDS):
+        return []
+    try:
+        raw = _dnn_raw_detections(frame_bgr, cam)
+    except Exception as exc:
+        log("Detecção: modelo falhou na análise (%s); reserva HOG" % exc)
+        raw = None
+        with _dnn_lock:
+            _dnn_state["ok"] = False
+            _dnn_state["error"] = str(exc)[:200]
+    if raw is not None:
+        return filter_detections(raw, cam)
+    if not kind_enabled(cam, "pessoa"):
+        return []
+    gray = frame_bgr if len(frame_bgr.shape) == 2 else cv2.cvtColor(
+        frame_bgr, cv2.COLOR_BGR2GRAY)
+    det = _hog_person_detection(gray, cam)
+    return [det] if det else []
+
+def detect_person(frame_gray, cam):
+    """Compatibilidade: True se o HOG encontrar uma pessoa."""
+    if not HAS_CV2:
+        return False
+    return _hog_person_detection(frame_gray, cam) is not None
 
 def motion_fraction(prev, cur, cam):
     a = crop_area(prev, cam.get("area") or "tela")
@@ -519,6 +782,43 @@ def motion_fraction(prev, cur, cam):
     _, mask = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     return float(np.count_nonzero(mask)) / float(mask.size)
+
+_KIND_COLORS = {"pessoa": (0, 180, 0), "carro": (255, 140, 0),
+                "animal": (200, 0, 200)}  # BGR
+_DRAW_LABEL = {"Ônibus": "Onibus", "Caminhão": "Caminhao",
+               "Pássaro": "Passaro"}
+
+def annotate_snapshot(path, detection):
+    """Desenha quadradinho + rótulo na foto do alerta (se houver caixa)."""
+    if not HAS_CV2 or not detection or not detection.get("box"):
+        return False
+    try:
+        img = cv2.imread(path)
+        if img is None:
+            return False
+        h, w = img.shape[:2]
+        x, y, bw, bh = detection["box"]
+        x1, y1 = int(x * w), int(y * h)
+        x2, y2 = int((x + bw) * w), int((y + bh) * h)
+        color = _KIND_COLORS.get(detection.get("kind"), (0, 180, 0))
+        thickness = max(2, w // 320)
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, thickness)
+        label = _DRAW_LABEL.get(detection.get("label") or "",
+                                detection.get("label") or "")
+        confidence = detection.get("confidence") or 0
+        text = "%s %d%%" % (label, round(confidence * 100)) if confidence else label
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale = max(0.6, w / 900.0)
+        (tw, th), _base = cv2.getTextSize(text, font, scale, thickness)
+        ty = max(th + 6, y1)
+        cv2.rectangle(img, (x1, ty - th - 6), (x1 + tw + 8, ty + 2),
+                      color, -1)
+        cv2.putText(img, text, (x1 + 4, ty - 3), font, scale,
+                    (255, 255, 255), thickness, cv2.LINE_AA)
+        return bool(cv2.imwrite(path, img,
+                                [cv2.IMWRITE_JPEG_QUALITY, 88]))
+    except Exception:
+        return False
 
 def take_snapshot(cam, out_path, timeout=20):
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
@@ -1066,7 +1366,7 @@ def rediscovery_monitor_loop():
             log("Monitor de IP: %s" % exc)
         time.sleep(60)
 
-def build_event_clip(cam, event_time, settings):
+def build_event_clip(cam, event_time, settings, kind="pessoa"):
     """Monta o clipe do evento a partir do buffer (antes + depois)."""
     cam_id = cam["id"]
     before = int(settings["seconds_before"])
@@ -1103,7 +1403,11 @@ def build_event_clip(cam, event_time, settings):
         return ""
     out_dir = os.path.join(DATA_DIR, "events", "cam%d" % cam_id)
     os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, event_time.strftime("%Y-%m-%d_%H-%M-%S") + ".mp4")
+    # Tipo no nome do arquivo: o alerta pelo Drive já diz o que foi
+    # (ex.: 2026-12-25_10-00-00-pessoa.mp4, -carro, -animal).
+    suffix = kind if kind in DETECTION_KINDS else "pessoa"
+    out_path = os.path.join(
+        out_dir, event_time.strftime("%Y-%m-%d_%H-%M-%S") + "-" + suffix + ".mp4")
     list_path = out_path + ".txt"
     with open(list_path, "w") as f:
         for seg in segments:
@@ -1123,24 +1427,39 @@ def build_event_clip(cam, event_time, settings):
         pass
     return os.path.relpath(out_path, DATA_DIR) if ok else ""
 
-def register_event(cam, settings):
+def register_event(cam, settings, detection=None):
     cam_id = cam["id"]
     now = datetime.now()
+    detection = detection or {"kind": "pessoa", "label": "Pessoa",
+                              "confidence": 0, "box": None}
+    kind = detection.get("kind") if detection.get("kind") in DETECTION_KINDS else "pessoa"
+    label = str(detection.get("label") or "Pessoa")
+    try:
+        confidence = min(1.0, max(0.0, float(detection.get("confidence") or 0)))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    box = detection.get("box")
     snap_rel = ""
     snap_dir = os.path.join(DATA_DIR, "snapshots", "cam%d" % cam_id)
     os.makedirs(snap_dir, exist_ok=True)
-    snap_path = os.path.join(snap_dir, now.strftime("%Y-%m-%d_%H-%M-%S") + ".jpg")
+    snap_path = os.path.join(
+        snap_dir, now.strftime("%Y-%m-%d_%H-%M-%S") + "-" + kind + ".jpg")
     if take_snapshot(cam, snap_path):
+        annotate_snapshot(snap_path, detection)
         snap_rel = os.path.relpath(snap_path, DATA_DIR)
     with _db_lock, db() as c:
         cur = c.execute(
-            "INSERT INTO events(camera_id,created_at,snapshot) VALUES(?,?,?)",
-            (cam_id, now.isoformat(timespec="seconds"), snap_rel))
+            "INSERT INTO events(camera_id,created_at,snapshot,kind,label,"
+            "confidence,box) VALUES(?,?,?,?,?,?,?)",
+            (cam_id, now.isoformat(timespec="seconds"), snap_rel, kind,
+             label, confidence,
+             json.dumps(box) if box else ""))
         event_id = cur.lastrowid
-    log("Câmera %d: pessoa detectada (evento %d)" % (cam_id, event_id))
+    log("Câmera %d: %s detectado(a) (evento %d, confiança %.0f%%)"
+        % (cam_id, label.lower(), event_id, confidence * 100))
     if cam.get("rec_event"):
         def finish():
-            clip_rel = build_event_clip(cam, now, settings)
+            clip_rel = build_event_clip(cam, now, settings, kind)
             with _db_lock, db() as c:
                 c.execute("UPDATE events SET clip=? WHERE id=?", (clip_rel, event_id))
             maybe_enqueue_drive_event(event_id)
@@ -1155,11 +1474,12 @@ _detection_slots = {"n": 1}
 def detection_loop(cam_id):
     """Um laço por câmera; o semáforo limita quantas analisam ao mesmo tempo."""
     width, height = 320, 180
-    frame_size = width * height
+    frame_size = width * height * 3  # colorido (BGR): o modelo precisa de cor
     while True:
         cam = get_camera(cam_id)
         settings = get_settings()
         if (not cam or not (cam.get("host") or "").strip() or not cam.get("alert")
+                or not any(kind_enabled(cam, k) for k in DETECTION_KINDS)
                 or not schedule_active(cam.get("schedule")) or not HAS_CV2):
             time.sleep(10)
             continue
@@ -1172,14 +1492,14 @@ def detection_loop(cam_id):
         cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin"]
         cmd += ffmpeg_input_args(cam, "detect")
         cmd += ["-an", "-vf", "fps=%d,scale=%d:%d" % (fps, width, height),
-                "-pix_fmt", "gray", "-f", "rawvideo", "-"]
+                "-pix_fmt", "bgr24", "-f", "rawvideo", "-"]
         proc = None
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL)
             prev = None
             frames = 0
-            last_event = 0.0
+            last_event = {}  # espera entre alertas por tipo (anti-spam)
             cooldown = int(settings["event_cooldown_seconds"])
             motion_limit = SENSITIVITY.get(cam.get("sensitivity") or "media",
                                            SENSITIVITY["media"])[0]
@@ -1188,15 +1508,25 @@ def detection_loop(cam_id):
                 if len(raw) < frame_size:
                     break
                 frames += 1
-                frame = np.frombuffer(raw, dtype=np.uint8).reshape((height, width))
+                frame = np.frombuffer(raw, dtype=np.uint8).reshape(
+                    (height, width, 3))
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 if prev is not None:
-                    frac = motion_fraction(prev, frame, cam)
-                    if frac >= motion_limit and time.time() - last_event >= cooldown:
+                    frac = motion_fraction(prev, gray, cam)
+                    now_ts = time.time()
+                    ready = [k for k in DETECTION_KINDS
+                             if kind_enabled(cam, k)
+                             and now_ts - last_event.get(k, 0.0) >= cooldown]
+                    if frac >= motion_limit and ready:
                         with _detection_semaphore:
-                            if detect_person(frame, cam):
-                                last_event = time.time()
-                                register_event(get_camera(cam_id), get_settings())
-                prev = frame
+                            fresh_cam = get_camera(cam_id)
+                            for det in detect_objects(frame, fresh_cam):
+                                if det["kind"] in ready:
+                                    last_event[det["kind"]] = time.time()
+                                    register_event(fresh_cam, get_settings(),
+                                                   det)
+                                    break
+                prev = gray
                 # Reavalia a configuração a cada ~30 s sem derrubar o fluxo
                 if int(time.time()) % 30 == 0:
                     fresh = get_camera(cam_id)
@@ -1516,6 +1846,18 @@ def drive_destination(settings, cam_id, filename, when=None):
     return "%s:%s/%s/%s/%s" % (settings["drive_remote"], settings["drive_folder"],
                                name, when.strftime("%Y-%m-%d"), filename)
 
+def drive_kind_allowed(kind, settings):
+    """Quais tipos de alerta vão para o Drive (drive_send_kinds).
+    Padrão 'pessoa' = comportamento antigo. 'todos' inclui carro/animal;
+    'nenhum' não envia clipe de alerta (gravação 24h do modo 'tudo' segue
+    a regra dela)."""
+    choice = settings.get("drive_send_kinds") or "pessoa"
+    if choice == "todos":
+        return True
+    if choice == "nenhum":
+        return False
+    return (kind or "pessoa") == "pessoa"
+
 def maybe_enqueue_drive_event(event_id):
     settings = get_settings()
     if not settings["drive_enabled"]:
@@ -1527,7 +1869,9 @@ def maybe_enqueue_drive_event(event_id):
     mode = settings["drive_mode"]
     if mode == "protegidos" and not row["protected"]:
         return
-    # modos "alertas" e "tudo" incluem o clipe do evento
+    if not drive_kind_allowed(row["kind"], settings):
+        return
+    # modos "alertas" e "tudo" incluem o clipe do evento (tipos escolhidos)
     with _db_lock, db() as c:
         c.execute("UPDATE events SET drive_status='pendente' WHERE id=?", (event_id,))
 
@@ -1541,6 +1885,97 @@ def drive_upload(local_rel, dest):
     tail = (result.stderr or result.stdout or "").strip().splitlines()
     return False, tail[-1][:300] if tail else "rclone falhou"
 
+# --- Ver vídeos já guardados no Drive (v1.3.2, para o APK) ---------------
+DRIVE_VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v")
+
+def drive_browse_root(settings):
+    folder = str(settings.get("drive_folder") or "").strip().strip("/")
+    remote = str(settings.get("drive_remote") or "gdrive").strip().rstrip(":")
+    return "%s:%s" % (remote, folder) if folder else "%s:" % remote
+
+def validate_drive_rel_path(rel):
+    """Caminho relativo dentro da pasta do Drive; None se inválido.
+    Bloqueia traversal, caminho absoluto, remote embutido e não-vídeo."""
+    rel = str(rel or "").strip().replace("\\", "/")
+    if not rel or rel.startswith("/") or ":" in rel.split("/")[0]:
+        return None
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    if not parts[-1].lower().endswith(DRIVE_VIDEO_EXTS):
+        return None
+    return "/".join(parts)
+
+def _drive_browse_guard(settings):
+    if not settings.get("drive_browse_enabled", True):
+        raise ValueError("Ver vídeos do Drive está desligado nas opções "
+                         "do painel (aba Google Drive).")
+    if not rclone_configured():
+        raise ValueError("Google Drive ainda não conectado. Conecte na aba "
+                         "Google Drive do painel para ver os vídeos.")
+
+def list_drive_videos(limit=None):
+    settings = get_settings()
+    _drive_browse_guard(settings)
+    if limit is None:
+        limit = settings.get("drive_browse_limit", 200)
+    try:
+        limit = max(1, min(1000, int(limit)))
+    except (TypeError, ValueError):
+        limit = 200
+    root = drive_browse_root(settings)
+    try:
+        result = rclone_run(["lsjson", "--recursive", "--files-only", root],
+                            timeout=120)
+    except Exception:
+        raise ValueError("Não consegui falar com o Google Drive agora. "
+                         "Confira a internet do Umbrel e tente de novo.")
+    if result.returncode != 0:
+        # Pasta ainda não existe = nenhum vídeo enviado ainda.
+        err = (result.stderr or "").lower()
+        if "not found" in err or "directory not found" in err:
+            return []
+        raise ValueError("Não consegui listar os vídeos do Google Drive. "
+                         "Toque em Testar conexão na aba Google Drive.")
+    try:
+        entries = json.loads(result.stdout or "[]")
+    except Exception:
+        raise ValueError("O Google Drive respondeu de um jeito inesperado. "
+                         "Tente de novo em instantes.")
+    items = []
+    for e in entries:
+        if e.get("IsDir"):
+            continue
+        rel = validate_drive_rel_path(e.get("Path") or "")
+        if not rel:
+            continue
+        parts = rel.split("/")
+        size = int(e.get("Size") or 0)
+        items.append({
+            "path": rel,
+            "name": e.get("Name") or parts[-1],
+            "camera": parts[0] if len(parts) > 1 else "",
+            "date": parts[1] if len(parts) > 2 else "",
+            "size": size,
+            "size_mb": round(size / 1e6, 1),
+            "modified": e.get("ModTime") or "",
+        })
+    items.sort(key=lambda x: x["modified"], reverse=True)
+    return items[:limit]
+
+def drive_video_size(rel):
+    """Tamanho do vídeo no Drive (para Range), ou None se não achar."""
+    settings = get_settings()
+    dest = drive_browse_root(settings) + "/" + rel
+    try:
+        result = rclone_run(["lsjson", dest], timeout=60)
+        entries = json.loads(result.stdout or "[]")
+    except Exception:
+        return None
+    if result.returncode != 0 or not entries:
+        return None
+    return int(entries[0].get("Size") or 0)
+
 def drive_worker_once():
     settings = get_settings()
     if not settings["drive_enabled"] or not rclone_configured():
@@ -1550,6 +1985,11 @@ def drive_worker_once():
         pending = [dict(r) for r in c.execute(
             "SELECT * FROM events WHERE drive_status='pendente' AND clip!='' ORDER BY id LIMIT 5")]
     for ev in pending:
+        if not drive_kind_allowed(ev.get("kind"), settings):
+            with _db_lock, db() as c:
+                c.execute("UPDATE events SET drive_status='nao-enfileirado' "
+                          "WHERE id=?", (ev["id"],))
+            continue
         when = datetime.fromisoformat(ev["created_at"])
         dest = drive_destination(settings, ev["camera_id"],
                                  os.path.basename(ev["clip"]), when)
@@ -1716,10 +2156,13 @@ def list_recordings():
                 drive_status = (meta.get(rel, {}).get("drive_status")
                                 or event_clips.get(rel, {}).get("drive_status")
                                 or "nao-enfileirado")
+                ev = event_clips.get(rel, {})
                 items.append({
                     "path": rel,
                     "camera": cam["name"] if cam else "?",
                     "kind": kind,
+                    "event_kind": ev.get("kind") or ("pessoa" if kind == "evento" else None),
+                    "label": ev.get("label") or ("Pessoa" if kind == "evento" else None),
                     "size_mb": round(os.path.getsize(path) / 1e6, 1),
                     "modified": datetime.fromtimestamp(os.path.getmtime(path)).isoformat(timespec="seconds"),
                     "protected": protected,
@@ -1804,6 +2247,7 @@ class Handler(BaseHTTPRequestHandler):
                     "buffer": workers.running(c["id"], "buffer"),
                 } for c in cameras},
             }
+            payload["detection_model"] = detection_model_status()
             payload.update(status_extra(cameras))
             self.send_json(payload)
             return
@@ -1824,19 +2268,50 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/events":
             if not self.require_auth():
                 return
+            q = urllib.parse.parse_qs(parsed.query)
+            kind_filter = (q.get("kind", [""])[0] or "").strip().lower()
             with db() as c:
-                rows = [dict(r) for r in c.execute(
-                    "SELECT * FROM events ORDER BY id DESC LIMIT 200")]
+                if kind_filter in DETECTION_KINDS:
+                    rows = [dict(r) for r in c.execute(
+                        "SELECT * FROM events WHERE kind=? "
+                        "ORDER BY id DESC LIMIT 200", (kind_filter,))]
+                else:
+                    rows = [dict(r) for r in c.execute(
+                        "SELECT * FROM events ORDER BY id DESC LIMIT 200")]
             names = {c["id"]: c["name"] for c in get_cameras()}
             for r in rows:
                 r["camera"] = names.get(r["camera_id"], "?")
                 r["protected"] = bool(r["protected"])
+                r["kind"] = r.get("kind") or "pessoa"
+                r["label"] = r.get("label") or "Pessoa"
+                r["confidence"] = float(r.get("confidence") or 0)
+                try:
+                    box = json.loads(r.get("box") or "")
+                    r["box"] = box if isinstance(box, list) and len(box) == 4 else None
+                except Exception:
+                    r["box"] = None
             self.send_json(rows)
             return
         if path == "/api/recordings":
             if not self.require_auth():
                 return
             self.send_json(list_recordings())
+            return
+        if path == "/api/drive/videos":
+            if not self.require_auth():
+                return
+            q = urllib.parse.parse_qs(parsed.query)
+            try:
+                items = list_drive_videos(q.get("limit", [None])[0])
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            self.send_json({"videos": items, "count": len(items)})
+            return
+        if path == "/api/drive/file":
+            if not self.require_auth():
+                return
+            self.stream_drive_file(parsed)
             return
         m = re.match(r"^/api/cameras/(\d+)/snapshot\.jpg$", path)
         if m:
@@ -1896,6 +2371,87 @@ class Handler(BaseHTTPRequestHandler):
                 shutil.copyfileobj(f, self.wfile, 64 * 1024)
             return
         self.send_json({"error": "não encontrado"}, 404)
+
+    def stream_drive_file(self, parsed):
+        """Transmite um vídeo do Drive pelo Umbrel (rclone cat), com
+        suporte a Range para o player do celular poder avançar."""
+        settings = get_settings()
+        try:
+            _drive_browse_guard(settings)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, 400)
+            return
+        rel = validate_drive_rel_path(
+            urllib.parse.parse_qs(parsed.query).get("path", [""])[0])
+        if not rel:
+            self.send_json({"error": "vídeo não encontrado no Drive"}, 404)
+            return
+        size = drive_video_size(rel)
+        if size is None:
+            self.send_json({"error": "vídeo não encontrado no Drive"}, 404)
+            return
+        start, end = 0, size - 1
+        range_header = self.headers.get("Range") or ""
+        m = re.match(r"bytes=(\d*)-(\d*)$", range_header.strip())
+        partial = False
+        if m and size > 0:
+            if m.group(1) == "" and m.group(2) != "":
+                start = max(0, size - int(m.group(2)))
+            elif m.group(1) != "":
+                start = int(m.group(1))
+                if m.group(2) != "":
+                    end = min(end, int(m.group(2)))
+            if start > end or start >= size:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            partial = True
+        length = end - start + 1
+        dest = drive_browse_root(settings) + "/" + rel
+        cmd = [RCLONE, "cat"]
+        if start:
+            cmd += ["--offset", str(start)]
+        cmd += ["--count", str(length), dest]
+        env = dict(os.environ, RCLONE_CONFIG=RCLONE_CONF)
+        proc = None
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, env=env)
+            ext = os.path.splitext(rel)[1].lower()
+            ctype = {".mp4": "video/mp4", ".m4v": "video/mp4",
+                     ".mov": "video/quicktime", ".webm": "video/webm",
+                     ".mkv": "video/x-matroska",
+                     ".avi": "video/x-msvideo"}.get(ext, "video/mp4")
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range",
+                                 "bytes %d-%d/%d" % (start, end, size))
+            if "download" in parsed.query:
+                self.send_header(
+                    "Content-Disposition",
+                    'attachment; filename="%s"' % os.path.basename(rel))
+            self.end_headers()
+            remaining = length
+            while remaining > 0:
+                chunk = proc.stdout.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if proc and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
 
     def stream_live(self, cam_id, leve=False):
         cam = get_camera(cam_id)
@@ -1998,9 +2554,16 @@ class Handler(BaseHTTPRequestHandler):
                     fields["retention_days"] = max(1, min(365, int(data["retention_days"])))
                 except Exception:
                     pass
-            for key in ("alert", "rec_event", "rec24"):
+            for key in ("alert", "rec_event", "rec24", "detect_person",
+                        "detect_vehicle", "detect_animal"):
                 if key in data:
                     fields[key] = 1 if data[key] else 0
+            if "detect_confidence" in data:
+                try:
+                    fields["detect_confidence"] = min(
+                        0.95, max(0.1, float(data["detect_confidence"])))
+                except (TypeError, ValueError):
+                    pass
             if data.get("password"):
                 fields["password_enc"] = encrypt_text(str(data["password"]))
             if data.get("clear_password"):
@@ -2149,8 +2712,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": tail[-1][:300] if tail else "rclone falhou"}, 502)
             return
         if path == "/api/drive/retry":
+            kinds = get_settings().get("drive_send_kinds") or "pessoa"
             with _db_lock, db() as c:
-                c.execute("UPDATE events SET drive_status='pendente' WHERE drive_status='erro' AND clip!=''")
+                if kinds == "todos":
+                    c.execute("UPDATE events SET drive_status='pendente' WHERE drive_status='erro' AND clip!=''")
+                elif kinds == "pessoa":
+                    c.execute("UPDATE events SET drive_status='pendente' WHERE drive_status='erro' AND clip!='' AND kind='pessoa'")
             self.send_json({"ok": True})
             return
         if path == "/api/cleanup":
@@ -2205,7 +2772,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <header><h1>📹 Câmeras do Diego</h1><small id="statusLine" style="color:#ffd9d9"></small></header>
 <nav>
 <button data-tab="cameras" class="on" onclick="tab('cameras')">Câmeras</button>
-<button data-tab="eventos" onclick="tab('eventos')">Alertas de pessoa</button>
+<button data-tab="eventos" onclick="tab('eventos')">Alertas</button>
 <button data-tab="gravacoes" onclick="tab('gravacoes')">Gravações</button>
 <button data-tab="config" onclick="tab('config')">Configurações</button>
 <button data-tab="drive" onclick="tab('drive')">Google Drive</button>
@@ -2217,7 +2784,15 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <div id="camGrid" class="grid"></div>
 </section>
 
-<section id="tab-eventos" style="display:none"><h2>Alertas de pessoa</h2><div id="events"></div></section>
+<section id="tab-eventos" style="display:none"><h2>Alertas (pessoa, carro e animal)</h2>
+<div class="card"><label>Mostrar</label>
+<select id="eventFilter" onchange="loadEvents()">
+<option value="">Todos os tipos</option>
+<option value="pessoa">Só pessoa</option>
+<option value="carro">Só carro/moto/ônibus/caminhão</option>
+<option value="animal">Só animal</option>
+</select></div>
+<div id="events"></div></section>
 
 <section id="tab-gravacoes" style="display:none">
 <h2>Gravações e linha do tempo</h2>
@@ -2233,7 +2808,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 
 <section id="tab-drive" style="display:none">
 <h2>Google Drive</h2>
-<div class="banner">O envio é feito pelo Umbrel, em segundo plano. Padrão: <b>só alertas de pessoa</b>. A configuração fica só neste Umbrel — nunca envie sua senha ou chave do Google no chat nem para ninguém.</div>
+<div class="banner">O envio é feito pelo Umbrel, em segundo plano. Padrão: <b>só alertas de pessoa</b> (você pode incluir carro e animal aqui embaixo). A configuração fica só neste Umbrel — nunca envie sua senha ou chave do Google no chat nem para ninguém.</div>
 <div class="card" id="driveCard"></div>
 <div class="card">
 <h3>Conectar sua conta — assistente fácil</h3>
@@ -2279,7 +2854,8 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <h3>Se o IP da câmera mudar</h3>
 <p>Você não precisa reservar IP no roteador. Com a opção <b>Achar câmera sozinho se o IP mudar</b> ligada (em Configurações), quando uma câmera para de responder o app procura ela de novo na rede de casa, confirma a identidade com a senha e o caminho cadastrados — e, quando a câmera permite, pelo número de série dela — e atualiza o IP sozinho, avisando no cartão da câmera. A procura é leve, no máximo uma vez a cada intervalo configurado. Se duas câmeras aceitarem a <b>mesma senha</b> e não der para distinguir, o app <b>não troca o IP às cegas</b>: ele avisa no painel para você confirmar. Para evitar essa dúvida, use uma senha da Conexão NVR diferente em cada câmera.</p>
 <h3>Como a detecção funciona (e o limite dela)</h3>
-<p>Para caber na memória do Umbrel, o app analisa o vídeo leve em poucos quadros por segundo. Primeiro ele percebe <b>movimento</b>; só então confere se é uma <b>pessoa</b> (OpenCV HOG). Movimento de carro, animal ou sombra não vira alerta de pessoa, mas a detecção pode falhar com pessoa longe, de costas, parcialmente escondida ou à noite. Ajuste sensibilidade e área por câmera e teste passando na frente da câmera.</p>
+<p id="modelState"><b>Modelo de detecção:</b> conferindo…</p>
+<p>Para caber na memória do Umbrel, o app analisa o vídeo leve em poucos quadros por segundo. Primeiro ele percebe <b>movimento</b>; só então um modelo leve (SSD MobileNet) confere se é <b>pessoa, carro/moto/ônibus/caminhão ou animal</b> (cachorro, gato, pássaro etc.). Em cada câmera você liga quais tipos quer e a <b>confiança mínima</b>: confiança maior = menos alerta falso, mas pode perder quem está longe. Comece com <b>pessoa ligada</b> (padrão) e ligue carro/animal só nas câmeras que veem rua ou quintal, testando um de cada vez. A detecção pode falhar com objeto longe, parcialmente escondido ou à noite. Se o modelo falhar, o app avisa aqui e volta a detectar só pessoa, do jeito antigo.</p>
 <h3>Conectar o Google Drive</h3>
 <p>Use o <b>assistente fácil</b> na aba <b>Google Drive</b>: ele mostra 4 passos com links diretos para criar sua chave gratuita no Google Cloud (uma única vez), você cola o ID e a chave secreta só no painel, autoriza na tela do Google e cola de volta o endereço da página final. Não precisa instalar nada no computador nem usar terminal. A chave compartilhada antiga do rclone bateu o limite de login do Google, por isso a chave precisa ser sua. Nunca envie senha, chave ou código no chat nem para ninguém.</p>
 <h3>Segurança</h3>
@@ -2337,7 +2913,7 @@ function renderCameras(){
     <h3>📹 ${esc(c.name)}</h3>
     <img class="snap" id="snap-${c.id}" alt="" ${c.configured?`src="/api/cameras/${c.id}/snapshot.jpg?t=${Date.now()}" onerror="this.style.display='none'"`:''}>
     <p><small>${c.configured?'Cadastrada':'Ainda não cadastrada'} •
-    Alerta ${c.alert?'ligado':'desligado'} • Grava evento ${c.rec_event?'sim':'não'} • 24h ${c.rec24?'ligado':'desligado'}${c.host?' • IP '+esc(c.host):''}</small></p>
+    Alerta ${c.alert?'ligado':'desligado'} • Detecta: ${[c.detect_person?'pessoa':null,c.detect_vehicle?'carro':null,c.detect_animal?'animal':null].filter(Boolean).join(', ')||'nada'} • Grava evento ${c.rec_event?'sim':'não'} • 24h ${c.rec24?'ligado':'desligado'}${c.host?' • IP '+esc(c.host):''}</small></p>
     ${c.ip_notice?`<div class="banner">🔎 ${esc(c.ip_notice)}</div>`:''}
     <div class="row">
       <button class="act" onclick="openLive(${c.id})">▶ Ao vivo</button>
@@ -2364,8 +2940,13 @@ function renderCameras(){
         <option value="udp" ${c.transport==='udp'?'selected':''}>UDP (padrão de muitas Yoosee)</option>
         <option value="tcp" ${c.transport==='tcp'?'selected':''}>TCP (tente se o UDP falhar)</option>
       </select>
-      ${switchRow('Alertar quando aparecer uma pessoa','alert-'+c.id,c.alert)}
-      ${switchRow('Gravar quando houver pessoa','recevent-'+c.id,c.rec_event)}
+      ${switchRow('Alertar quando detectar (tipos abaixo)','alert-'+c.id,c.alert)}
+      ${switchRow('Detectar pessoa','detperson-'+c.id,c.detect_person)}
+      ${switchRow('Detectar carro, moto, ônibus e caminhão','detvehicle-'+c.id,c.detect_vehicle)}
+      ${switchRow('Detectar animal (cachorro, gato, pássaro…)','detanimal-'+c.id,c.detect_animal)}
+      <label>Confiança mínima da detecção (10 a 95%; padrão 50%)</label>
+      <input id="detconf-${c.id}" type="number" min="10" max="95" value="${Math.round((c.detect_confidence??0.5)*100)}">
+      ${switchRow('Gravar clipe quando detectar','recevent-'+c.id,c.rec_event)}
       ${switchRow('Gravar 24 horas','rec24-'+c.id,c.rec24)}
       <label>Qualidade de gravação</label>
       <select id="quality-${c.id}">
@@ -2398,6 +2979,9 @@ async function saveCamera(id){
     name:$('name-'+id).value,host:$('host-'+id).value,port:$('port-'+id).value,
     username:$('user-'+id).value,path_mode:$('path-'+id).value,custom_path:$('custom-'+id).value,
     transport:$('transport-'+id).value,alert:$('alert-'+id).checked,
+    detect_person:$('detperson-'+id).checked,detect_vehicle:$('detvehicle-'+id).checked,
+    detect_animal:$('detanimal-'+id).checked,
+    detect_confidence:Number($('detconf-'+id).value)/100,
     rec_event:$('recevent-'+id).checked,rec24:$('rec24-'+id).checked,
     quality:$('quality-'+id).value,schedule:$('schedule-'+id).value,area:$('area-'+id).value,
     sensitivity:$('sens-'+id).value,retention_days:$('retention-'+id).value,
@@ -2418,10 +3002,13 @@ async function rediscoverNow(id){
 }
 function openLive(id){$('live').style.display='block';$('liveImg').src='/api/cameras/'+id+'/live.mjpg?t='+Date.now();}
 function closeLive(){$('live').style.display='none';$('liveImg').src='';}
+const KIND_ICON={pessoa:'🧍',carro:'🚗',animal:'🐶'};
 async function loadEvents(){
-  const rows=await api('/api/events');
+  const f=$('eventFilter')?$('eventFilter').value:'';
+  const rows=await api('/api/events'+(f?'?kind='+f:''));
   $('events').innerHTML=rows.length?rows.map(e=>`
-    <div class="card"><b>${esc(e.camera)}</b> • ${esc(e.created_at.replace('T',' '))}
+    <div class="card"><b>${KIND_ICON[e.kind]||''} ${esc(e.label||'Pessoa')}</b>${e.confidence?' • confiança '+Math.round(e.confidence*100)+'%':''}<br>
+    <b>${esc(e.camera)}</b> • ${esc(e.created_at.replace('T',' '))}
     ${e.snapshot?`<p><img class="snap" src="/api/file?path=${encodeURIComponent(e.snapshot)}"></p>`:''}
     <p><small>Drive: ${esc(e.drive_status)}${e.drive_error?' — '+esc(e.drive_error):''}</small></p>
     ${e.clip?`<div class="row">
@@ -2429,7 +3016,7 @@ async function loadEvents(){
       <a href="/api/file?path=${encodeURIComponent(e.clip)}&download=1"><button class="act alt">Baixar</button></a>
       <button class="act alt" onclick="protect('${e.clip}',${e.protected?'false':'true'})">${e.protected?'🔒 Protegido (toque p/ liberar)':'Proteger clipe'}</button>
     </div>`:'<p><small>Clipe ainda sendo montado ou gravação de evento desligada.</small></p>'}
-    </div>`).join(''):'<div class="card">Nenhum alerta de pessoa ainda.</div>';
+    </div>`).join(''):'<div class="card">Nenhum alerta desse tipo ainda.</div>';
 }
 async function loadRecordings(){
   const [rows,status]=await Promise.all([api('/api/recordings'),api('/api/status')]);
@@ -2438,7 +3025,7 @@ async function loadRecordings(){
   $('recordings').innerHTML=rows.length?`<div class="card"><table>
     <tr><th>Quando</th><th>Câmera</th><th>Tipo</th><th>Tamanho</th><th>Drive</th><th></th></tr>
     ${rows.map(r=>`<tr><td>${esc(r.modified.replace('T',' '))}</td><td>${esc(r.camera)}</td>
-      <td>${esc(r.kind)}${r.protected?' 🔒':''}</td><td>${r.size_mb} MB</td><td>${esc(r.drive_status)}</td>
+      <td>${esc(r.kind)}${r.label?' ('+esc(r.label)+')':''}${r.protected?' 🔒':''}</td><td>${r.size_mb} MB</td><td>${esc(r.drive_status)}</td>
       <td><a href="/api/file?path=${encodeURIComponent(r.path)}">Ver</a> •
       <a href="/api/file?path=${encodeURIComponent(r.path)}&download=1">Baixar</a> •
       <a href="#" onclick="protect('${r.path}',${r.protected?'false':'true'});return false">${r.protected?'Liberar':'Proteger'}</a> •
@@ -2476,12 +3063,21 @@ function renderSettings(){
     ${switchRow('Enviar para o Google Drive','d-enabled',d.drive_enabled)}
     <label>O que enviar</label>
     <select id="d-mode">
-      <option value="alertas" ${d.drive_mode==='alertas'?'selected':''}>Só alertas de pessoa (padrão)</option>
+      <option value="alertas" ${d.drive_mode==='alertas'?'selected':''}>Só alertas (tipos escolhidos abaixo)</option>
       <option value="protegidos" ${d.drive_mode==='protegidos'?'selected':''}>Só clipes protegidos</option>
       <option value="tudo" ${d.drive_mode==='tudo'?'selected':''}>Todas as gravações</option>
     </select>
+    <label>Quais tipos de alerta enviar</label>
+    <select id="d-kinds">
+      <option value="pessoa" ${d.drive_send_kinds==='pessoa'?'selected':''}>Só pessoa (padrão)</option>
+      <option value="todos" ${d.drive_send_kinds==='todos'?'selected':''}>Todos: pessoa, carro e animal</option>
+      <option value="nenhum" ${d.drive_send_kinds==='nenhum'?'selected':''}>Nenhum alerta</option>
+    </select>
+    <p><small>O nome do clipe enviado já diz o tipo (termina em -pessoa, -carro ou -animal).</small></p>
     <label>Nome do remote no rclone</label><input id="d-remote" value="${esc(d.drive_remote)}">
     <label>Pasta no Google Drive</label><input id="d-folder" value="${esc(d.drive_folder)}">
+    ${switchRow('Ver vídeos do Drive no app do celular','d-browse',d.drive_browse_enabled)}
+    <label>Máximo de vídeos do Drive listados no app</label><input id="d-browse-limit" type="number" min="1" max="1000" value="${d.drive_browse_limit}">
     ${switchRow('Apagar a cópia local depois de enviar (clipes protegidos ficam)','d-dellocal',d.drive_delete_local_after)}
     <label>Apagar do Drive após quantos dias (0 = nunca)</label><input id="d-retention" type="number" value="${d.drive_retention_days}">
     <p><button class="act" onclick="saveDriveSettings()">Salvar opções do Drive</button></p>`;
@@ -2500,8 +3096,10 @@ async function saveSettings(){
 async function saveDriveSettings(){
   settings=await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
     drive_enabled:$('d-enabled').checked,drive_mode:$('d-mode').value,
+    drive_send_kinds:$('d-kinds').value,
     drive_remote:$('d-remote').value,drive_folder:$('d-folder').value,
-    drive_delete_local_after:$('d-dellocal').checked,drive_retention_days:Number($('d-retention').value)})});
+    drive_delete_local_after:$('d-dellocal').checked,drive_retention_days:Number($('d-retention').value),
+    drive_browse_enabled:$('d-browse').checked,drive_browse_limit:Number($('d-browse-limit').value)})});
   $('driveMsg').textContent='Opções salvas ✅';
 }
 async function cleanup(){await api('/api/cleanup',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});alert('Limpeza feita.');}
@@ -2540,7 +3138,8 @@ async function retryDrive(){
 }
 async function loadStatus(){
   const st=await api('/api/status');
-  $('statusLine').textContent=`v${st.version} • Gravações ${st.disk.recordings_gb}/${st.disk.limit_gb} GB • Drive ${st.rclone_configured?'configurado':'não configurado'}${st.disk.warning?' • ⚠ espaço acabando':''}`;
+  if(st.detection_model){$('modelState').innerHTML='<b>Modelo de detecção:</b> '+esc(st.detection_model.message);}
+  $('statusLine').textContent=`v${st.version} • Gravações ${st.disk.recordings_gb}/${st.disk.limit_gb} GB • Drive ${st.rclone_configured?'configurado':'não configurado'}${st.detection_model&&!st.detection_model.available?' • ⚠ modelo indisponível (só pessoa)':''}${st.disk.warning?' • ⚠ espaço acabando':''}`;
   $('driveState').innerHTML=st.rclone_configured
     ?'<b>Estado:</b> Google Drive conectado ✅ (ligue ou desligue o envio aqui em cima, do seu jeito)'
     :'<b>Estado:</b> ainda não conectado — siga os 4 passos aqui embaixo.';
@@ -2584,6 +3183,7 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     log("Câmeras do Diego v%s ouvindo na porta %d (OpenCV: %s)"
         % (APP_VERSION, PORT, "sim" if HAS_CV2 else "NÃO — detecção desligada"))
+    detection_model_status()  # carrega o modelo já na subida e registra
     try:
         server.serve_forever()
     except KeyboardInterrupt:
