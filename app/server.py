@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Câmeras do Diego — app completo para o Umbrel (v1.5.0).
+"""Câmeras do Diego — app completo para o Umbrel (v1.5.1).
 
 Recebe as 5 câmeras Yoosee via RTSP (Conexão NVR), detecta pessoa, carro e
 animal de forma leve (movimento acorda a análise; SSD MobileNet v1 COCO no
 OpenCV DNN confirma, com HOG de reserva só para pessoa), grava eventos e/ou
 24 horas com ffmpeg sem recodificar, controla cota de espaço e envia clipes
 ao Google Drive via rclone quando configurado pelo próprio Diego.
+
+v1.5.1: extração de chaves da campainha robusta para a variante Kement
+(com.eken.kement, a do Diego) e para pacotes divididos: XAPK/APKS/APKM/ZIP
+com APKs aninhados em qualquer pasta, splits, vários arquivos de uma vez,
+candidatas de login e de socket pontuadas e tentadas em ordem, diagnóstico
+em português do que foi achado no pacote e headers conforme a variante.
 
 v1.5.0: campainha LiveHome/EKEN integrada pela nuvem com conta secundária
 (compartilhada da conta proprietária por QR ou e-mail): toque e movimento
@@ -75,7 +81,7 @@ from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8765"))
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -2146,7 +2152,7 @@ def drive_loop():
         time.sleep(60)
 
 # --------------------------------------------------------------------------
-# Campainha LiveHome/EKEN (v1.5.0)
+# Campainha LiveHome/EKEN (v1.5.0; extração reforçada na v1.5.1)
 #
 # O Umbrel entra na nuvem LiveHome com uma CONTA SECUNDÁRIA (outro e-mail,
 # criada por Diego no app LiveHome) para quem a conta proprietária
@@ -2169,10 +2175,23 @@ def drive_loop():
 # testes rodarem com nuvem simulada, sem rede.
 # --------------------------------------------------------------------------
 DOORBELL_API_BASE = "https://api.v2.gdxp.com/"
-DOORBELL_APP_VERSION = "2.6.2"
+# Duas variantes na mesma nuvem: a do Diego é a Kement (com.eken.kement,
+# app "LiveHome" v2.3.2, privacidade em /privacy_agreement/kement); a outra
+# é com.eken.doorbell (Aiwit renomeado, v2.6.2). A variante detectada no
+# pacote enviado fica guardada e manda nos headers; sem detecção, o padrão
+# é Kement. Se o login for recusado, a outra identidade é tentada uma vez
+# e a que funcionar é promovida (sem expor chave nenhuma).
+DOORBELL_VARIANTS = {
+    "kement": {"app_name": "Kement", "app_version": "2.3.2",
+               "package": "com.eken.kement"},
+    "doorbell": {"app_name": "LiveHome", "app_version": "2.6.2",
+                 "package": "com.eken.doorbell"},
+}
+DOORBELL_DEFAULT_VARIANT = "kement"
+DOORBELL_APP_VERSION = DOORBELL_VARIANTS[DOORBELL_DEFAULT_VARIANT]["app_version"]
 DOORBELL_DEDUP_SECONDS = 20
 DOORBELL_PHOTO_DELAYS = (10, 10, 20, 30, 20)   # ~10s após o evento, até ~90s
-DOORBELL_PACKAGE_LIMIT = 90 * 1024 * 1024
+DOORBELL_PACKAGE_LIMIT = 120 * 1024 * 1024
 DOORBELL_QR_IMAGE_LIMIT = 15 * 1024 * 1024
 DOORBELL_SETTINGS_KEYS = (
     "doorbell_enabled", "doorbell_name", "doorbell_call_enabled",
@@ -2184,7 +2203,9 @@ DOORBELL_SECRET_KEYS = {
     "email": "doorbell_secret_email",
     "password": "doorbell_secret_password",
     "login_key": "doorbell_secret_login_key",
+    "login_candidates": "doorbell_secret_login_candidates",
     "socket_key": "doorbell_secret_socket_key",
+    "app_variant": "doorbell_secret_app_variant",
     "socket_candidates": "doorbell_secret_socket_candidates",
     "qr": "doorbell_secret_qr",
     "qr_fields": "doorbell_secret_qr_fields",
@@ -2233,20 +2254,20 @@ def doorbell_secrets():
     for field, key in DOORBELL_SECRET_KEYS.items():
         stored = _settings_raw_get(key)
         plain = decrypt_text(stored) if isinstance(stored, str) else ""
-        if field in ("socket_candidates", "qr_fields"):
+        if field in ("socket_candidates", "login_candidates", "qr_fields"):
             try:
                 out[field] = json.loads(plain) if plain else (
-                    [] if field == "socket_candidates" else {})
+                    {} if field == "qr_fields" else [])
             except Exception:
-                out[field] = [] if field == "socket_candidates" else {}
+                out[field] = {} if field == "qr_fields" else []
         else:
             out[field] = plain
     return out
 
 def doorbell_save_secret(field, value):
     key = DOORBELL_SECRET_KEYS[field]
-    if field in ("socket_candidates", "qr_fields"):
-        value = json.dumps(value or ([] if field == "socket_candidates" else {}))
+    if field in ("socket_candidates", "login_candidates", "qr_fields"):
+        value = json.dumps(value or ({} if field == "qr_fields" else []))
     _settings_raw_set(key, encrypt_text(str(value)) if value else None)
 
 def doorbell_erase_secrets():
@@ -2447,21 +2468,96 @@ def decode_qr_image(data, cv2_module=None):
 
 # --- Extração local das chaves do pacote oficial (APK/XAPK/DEX) ------------
 # Leitor DEX próprio e mínimo: só a tabela de strings, os valores estáticos
-# das classes e as strings carregadas por método (const-string). Heurísticas:
-# a chave de assinatura do login aparece como 'EKDB_...' (também dentro do
-# formato '%s/%s/%s<chave>'); a chave do socket é uma constante com cara de
-# segredo na mesma classe do nome "LiveHome" ou, em último caso, carregada
-# no mesmo método que a palavra "login". Vários candidatos do socket são
-# guardados cifrados e tentados em ordem no login do socket; o primeiro que
-# funcionar é promovido para a frente da lista.
+# das classes e as strings carregadas por método (const-string).
+#
+# v1.5.1: o pacote da variante Kement (com.eken.kement, a do Diego) não
+# casava com as heurísticas da v1.5.0, que só conheciam a variante
+# com.eken.doorbell ("LiveHome" no grupo estático e chave EKDB_...). Agora:
+# - o pacote pode ser APK, XAPK, APKS, APKM, ZIP com splits ou DEX solto,
+#   com APKs aninhados em qualquer pasta/profundidade razoável e splits
+#   (base.apk, split_config.*.apk...) lidos também, com limites anti
+#   zip-bomb (entradas, tamanho por arquivo/total, profundidade, razão de
+#   compressão) e leitura em fluxo com teto;
+# - nomes de app aceitos nos grupos: LiveHome, Aiwit, Kement/kement,
+#   doorbell e variações de caixa, além de marcadores da nuvem
+#   (api.v2.gdxp.com, app_group/login, privacy_agreement/kement,
+#   com.eken.kement/doorbell, check_session, kickout-app...);
+# - chave de login E chave do socket viram listas de candidatas PONTUADAS
+#   (formato de assinatura %s/...<chave>, prefixo EKDB_/outros, constante
+#   estática junto de nome do app/marcador da nuvem, const-string no mesmo
+#   método que "login"/comandos do socket). As candidatas são tentadas em
+#   ordem no login e a que funcionar é promovida; confiança é registrada
+#   no diagnóstico, sem nunca mostrar as chaves.
+_DOORBELL_APP_NAMES = {"livehome", "aiwit", "kement", "doorbell",
+                       "live home", "kemoo"}
+_DOORBELL_CLOUD_MARKERS = (
+    "api.v2.gdxp.com", "app_group/login", "privacy_agreement/kement",
+    "privacy_agreement", "install_agreement", "com.eken.kement",
+    "com.eken.doorbell", "com.kement.doorbell", "check_session",
+    "kickout-app", "cmd_servers", "oss_get_files", "wakeup_type")
+_DOORBELL_SOCKET_MARKERS = ("kickout-app", "device-info", "wakeup_type",
+                            "cmd_servers", "check_session")
 _SECRET_CHARS = set("&^%$#@!*+=~?|")
-_SECRET_RE = re.compile(r"^[A-Za-z0-9&^%$#@!*+=~?|_\-]{8,40}$")
+_SECRET_RE = re.compile(r"^[A-Za-z0-9&^%$#@!*+=~?|_\-]{8,48}$")
+_SECRET_WORDS = {"password", "username", "login", "logout", "android",
+                 "androidx", "livehome", "kement", "aiwit", "doorbell",
+                 "pushToken", "session_id", "device_udid"}
+
+def _secret_shape_score(text):
+    """Pontos pela 'cara de segredo' (0 = não parece chave)."""
+    text = text or ""
+    if not _SECRET_RE.match(text):
+        return 0
+    if text.lower() in _SECRET_WORDS or text.startswith(("%s", "android",
+                                                         "androidx", "com.",
+                                                         "org.", "http")):
+        return 0
+    if text.count(".") >= 2 or "/" in text or " " in text:
+        return 0
+    specials = sum(c in _SECRET_CHARS for c in text)
+    has_digit = any(c.isdigit() for c in text)
+    has_alpha = any(c.isalpha() for c in text)
+    mixed_case = any(c.islower() for c in text) and any(c.isupper()
+                                                        for c in text)
+    if not has_alpha:
+        return 0
+    if specials == 0 and not (has_digit and (mixed_case or "_" in text)):
+        return 0
+    score = 2
+    if 12 <= len(text) <= 32:
+        score += 2
+    if specials >= 2:
+        score += 2
+    elif specials == 1:
+        score += 1
+    if has_digit and mixed_case:
+        score += 1
+    if re.match(r"^[A-Z]{2,10}_", text):
+        score += 2
+    return score
 
 def _looks_like_secret(text):
-    return bool(_SECRET_RE.match(text or "")
-                and sum(c in _SECRET_CHARS for c in text) >= 2
-                and any(c.isalpha() for c in text)
-                and not text.startswith(("%s", "android", "androidx")))
+    return _secret_shape_score(text) >= 4
+
+def _group_markers(group):
+    """(tem_nome_do_app, tem_marcador_da_nuvem, tem_comando_do_socket)"""
+    lowered = [str(t).strip().lower() for t in group]
+    has_app = any(t in _DOORBELL_APP_NAMES for t in lowered)
+    joined = "\n".join(lowered)
+    has_cloud = any(m in joined for m in _DOORBELL_CLOUD_MARKERS)
+    has_socket = any(m in joined for m in _DOORBELL_SOCKET_MARKERS)
+    return has_app, has_cloud, has_socket
+
+def _variant_from_texts(texts):
+    joined = "\n".join(str(t).lower() for t in texts)
+    if "com.eken.kement" in joined or "privacy_agreement/kement" in joined \
+            or "com.kement.doorbell" in joined:
+        return "kement"
+    if "com.eken.doorbell" in joined or "aiwit" in joined:
+        return "doorbell"
+    if "kement" in joined:
+        return "kement"
+    return ""
 
 class _DexStrings:
     """Strings + constantes estáticas + const-string por método de um DEX."""
@@ -2576,74 +2672,319 @@ class _DexStrings:
                 found.add(self.strings[idx])
         return found
 
-def _dex_blobs_from_package(data, depth=0):
-    """(nome, bytes) de cada classes*.dex num APK/XAPK/DEX solto."""
-    if data[:4] == b"dex\n":
-        yield "classes.dex", data
-        return
-    if depth > 2:
-        return
-    total = 0
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        for info in archive.infolist():
-            name = info.filename
-            base = name.rsplit("/", 1)[-1]
-            if re.fullmatch(r"classes\d*\.dex", base):
-                if info.file_size > 120 * 1024 * 1024:
-                    continue
-                total += info.file_size
-                if total > 250 * 1024 * 1024:
-                    break
-                yield name, archive.read(info)
-            elif name.lower().endswith(".apk") and "/" not in name \
-                    and not base.startswith("config."):
-                # XAPK: o APK principal vem dentro do pacote.
-                if info.file_size <= DOORBELL_PACKAGE_LIMIT:
-                    yield from _dex_blobs_from_package(
-                        archive.read(info), depth + 1)
+# Limites do leitor de pacote (anti zip-bomb, sem explodir a memória do
+# Umbrel de 700 MB): profundidade, entradas, tamanho por arquivo e total.
+_PKG_MAX_DEPTH = 4
+_PKG_MAX_ENTRIES = 3000
+_PKG_MAX_NESTED_APKS = 40
+_PKG_MAX_DEX_BYTES = 120 * 1024 * 1024
+_PKG_MAX_TOTAL_DEX = 250 * 1024 * 1024
+_PKG_MAX_NESTED_BYTES = 300 * 1024 * 1024
+_PKG_MAX_DECLARED_TOTAL = 900 * 1024 * 1024
 
-def extract_doorbell_keys(package_bytes):
-    """Extrai (chave_login, [candidatos_socket]) do pacote, 100% local.
-    Nunca devolve as chaves para a interface — quem chama guarda cifrado."""
-    login_key = ""
-    scores = {}
-    dex_count = 0
-    for _name, blob in _dex_blobs_from_package(package_bytes):
-        dex_count += 1
-        dex = _DexStrings(blob)
+def _read_zip_entry_capped(archive, info, cap):
+    """Lê uma entrada em fluxo, parando no teto (cabeçalho pode mentir)."""
+    chunks = []
+    total = 0
+    with archive.open(info) as handle:
+        while True:
+            chunk = handle.read(256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                return None
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+def _package_dex_blobs(data, filename=""):
+    """Varre o pacote e devolve ([(nome, bytes DEX)], diagnóstico).
+
+    Aceita DEX solto e ZIP/APK/XAPK/APKS/APKM com classes*.dex na raiz ou
+    em subpasta e APKs aninhados (base/splits) em qualquer pasta, até a
+    profundidade e os tetos acima. O diagnóstico nunca traz as chaves."""
+    meta = {"format": "desconhecido", "entries": 0, "nested_apks": 0,
+            "splits": 0, "dex_count": 0, "dex_bytes": 0, "skipped": 0,
+            "variant": "", "warnings": []}
+    ext = os.path.splitext(str(filename or ""))[1].lower()
+    if data[:4] == b"dex\n":
+        meta.update(format="DEX solto", dex_count=1, dex_bytes=len(data))
+        return [("classes.dex", data)], meta
+    if data[:2] != b"PK":
+        meta["warnings"].append(
+            "O arquivo não parece um pacote Android (APK/XAPK/APKS/APKM/"
+            "ZIP/DEX). Confira se baixou o pacote oficial do LiveHome/"
+            "Kement e envie sem descompactar.")
+        return [], meta
+    dexes = []
+    state = {"entries": 0, "nested": 0, "nested_bytes": 0,
+              "dex_bytes": 0, "declared": 0}
+    hints = []
+
+    def walk(blob, depth, prefix):
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(blob))
+        except Exception:
+            meta["warnings"].append(
+                "Uma parte do pacote não abriu como ZIP/APK e foi pulada.")
+            return
+        with archive:
+            for info in archive.infolist():
+                state["entries"] += 1
+                if state["entries"] > _PKG_MAX_ENTRIES:
+                    meta["warnings"].append(
+                        "Pacote com arquivos demais; parei a leitura por "
+                        "segurança. Envie só o pacote oficial do app.")
+                    return
+                name = info.filename.replace("\\", "/")
+                base = name.rsplit("/", 1)[-1]
+                lower = name.lower()
+                state["declared"] += max(0, info.file_size)
+                if state["declared"] > _PKG_MAX_DECLARED_TOTAL:
+                    meta["warnings"].append(
+                        "Pacote descompactado grande demais; parei a "
+                        "leitura por segurança (proteção contra zip-bomb).")
+                    return
+                if info.is_dir():
+                    continue
+                # Razão de compressão absurda em arquivo grande: pula.
+                if info.file_size > 10 * 1024 * 1024 and info.compress_size \
+                        and info.file_size > 200 * info.compress_size:
+                    meta["skipped"] += 1
+                    continue
+                if base == "AndroidManifest.xml" and info.file_size < 4_000_000:
+                    raw = _read_zip_entry_capped(archive, info, 4_000_000)
+                    if raw:
+                        for needle in (b"com.eken.kement",
+                                       b"com.eken.doorbell"):
+                            if needle in raw or needle.decode().encode(
+                                    "utf-16-le") in raw:
+                                hints.append(needle.decode())
+                    continue
+                if re.fullmatch(r"classes\d*\.dex", base, re.I):
+                    if info.file_size > _PKG_MAX_DEX_BYTES \
+                            or state["dex_bytes"] + info.file_size \
+                            > _PKG_MAX_TOTAL_DEX:
+                        meta["skipped"] += 1
+                        continue
+                    blob_dex = _read_zip_entry_capped(
+                        archive, info, _PKG_MAX_DEX_BYTES)
+                    if blob_dex is None:
+                        meta["skipped"] += 1
+                        continue
+                    state["dex_bytes"] += len(blob_dex)
+                    dexes.append((prefix + name, blob_dex))
+                elif lower.endswith((".apk", ".xapk", ".apks", ".apkm")):
+                    if depth >= _PKG_MAX_DEPTH \
+                            or state["nested"] >= _PKG_MAX_NESTED_APKS:
+                        meta["skipped"] += 1
+                        continue
+                    if info.file_size > DOORBELL_PACKAGE_LIMIT \
+                            or state["nested_bytes"] + info.file_size \
+                            > _PKG_MAX_NESTED_BYTES:
+                        meta["skipped"] += 1
+                        meta["warnings"].append(
+                            "Um APK de dentro do pacote é grande demais e "
+                            "foi pulado; se as chaves não aparecerem, "
+                            "envie o arquivo base (base.apk) sozinho.")
+                        continue
+                    inner = _read_zip_entry_capped(
+                        archive, info, DOORBELL_PACKAGE_LIMIT)
+                    if inner is None:
+                        meta["skipped"] += 1
+                        continue
+                    state["nested"] += 1
+                    state["nested_bytes"] += len(inner)
+                    if base.lower().startswith(("split", "config")):
+                        meta["splits"] += 1
+                    walk(inner, depth + 1, prefix + name + "!/")
+    walk(data, 0, "")
+    meta["entries"] = state["entries"]
+    meta["nested_apks"] = state["nested"]
+    meta["dex_count"] = len(dexes)
+    meta["dex_bytes"] = state["dex_bytes"]
+    meta["variant"] = _variant_from_texts(hints)
+    if ext in (".xapk", ".apks", ".apkm", ".apk", ".zip"):
+        meta["format"] = ext[1:].upper()
+    elif state["nested"]:
+        meta["format"] = "pacote com APKs dentro (XAPK/APKS/APKM/ZIP)"
+    elif dexes:
+        meta["format"] = "APK/ZIP com DEX dentro"
+    if meta["splits"]:
+        meta["warnings"].append(
+            "Pacote dividido (splits) detectado: li o base e os splits.")
+    return dexes, meta
+
+def _dex_blobs_from_package(data, depth=0):
+    """Compatibilidade: (nome, bytes) de cada classes*.dex do pacote."""
+    dexes, _meta = _package_dex_blobs(data)
+    yield from dexes
+
+def _ranked_candidates(scores, limit=10):
+    return [k for k, _v in sorted(scores.items(),
+                                  key=lambda kv: (-kv[1], kv[0]))[:limit]]
+
+def extract_doorbell_keys_detailed(package_bytes, filename=""):
+    """Extração completa com diagnóstico (sem as chaves no diagnóstico).
+
+    Devolve dict com login_candidates/socket_candidates (listas ordenadas
+    por pontuação, só para guardar cifrado), variant e diagnostics."""
+    dexes, meta = _package_dex_blobs(package_bytes, filename)
+    login_scores = {}
+    socket_scores = {}
+    app_names_found = set()
+    cloud_marker_found = False
+    dex_failed = 0
+
+    def add(scores, text, points):
+        shape = _secret_shape_score(text)
+        if shape:
+            scores[text] = max(scores.get(text, 0), points + shape)
+
+    for _name, blob in dexes:
+        try:
+            dex = _DexStrings(blob)
+        except Exception:
+            dex_failed += 1
+            continue
         pool = set(dex.strings)
-        if not login_key:
-            for text in dex.strings:
-                m = re.fullmatch(r"%s/%s/%s(EKDB_\S{6,40})", text)
-                if m and m.group(1) in pool:
-                    login_key = m.group(1)
-                    break
-            if not login_key:
-                for text in dex.strings:
-                    if re.fullmatch(r"EKDB_\S{8,40}", text) \
-                            and _looks_like_secret(text):
-                        login_key = text
-                        break
+        variant = _variant_from_texts(dex.strings)
+        if variant and not meta["variant"]:
+            meta["variant"] = variant
+        for text in dex.strings:
+            low = text.strip().lower()
+            if low in _DOORBELL_APP_NAMES:
+                app_names_found.add(text.strip())
+            if any(m in low for m in _DOORBELL_CLOUD_MARKERS):
+                cloud_marker_found = True
+            # Formato de assinatura do login: "%s/%s/%s<chave>",
+            # "%s/%s<chave>", "%s%s<chave>" (a chave também costuma
+            # existir sozinha na tabela de strings).
+            m = re.fullmatch(r"%s(?:/%s){1,2}/?(\S{6,48})", text) \
+                or re.fullmatch(r"%s%s(\S{6,48})", text)
+            if m:
+                tail = m.group(1)
+                add(login_scores, tail, 24 if tail in pool else 18)
+            if re.fullmatch(r"EKDB_\S{8,48}", text):
+                add(login_scores, text, 22)
+            elif re.fullmatch(r"[A-Z]{2,10}_[A-Za-z0-9&^%$#@!*+=~?|_\-]{8,40}",
+                              text):
+                add(login_scores, text, 6)
         for group in dex.static_string_groups():
-            if "LiveHome" in group:
-                for text in group:
-                    if _looks_like_secret(text) \
-                            and not text.startswith("EKDB_"):
-                        scores[text] = scores.get(text, 0) + 2
-        if not scores:
+            has_app, has_cloud, has_socket = _group_markers(group)
+            if not (has_app or has_cloud):
+                continue
+            for text in group:
+                if has_app or has_cloud:
+                    add(socket_scores, text, 14 if has_app else 10)
+                    add(login_scores, text, 7 if has_cloud else 5)
+                if has_socket:
+                    add(socket_scores, text, 6)
+        # Método que carrega "login"/comandos junto de uma constante:
+        # só varre métodos se ainda falta candidata forte (custa mais).
+        strong_socket = any(v >= 16 for v in socket_scores.values())
+        strong_login = any(v >= 24 for v in login_scores.values())
+        if not (strong_socket and strong_login):
+            scanned = 0
             for group in dex.method_string_groups():
-                if "login" in group:
-                    for text in group:
-                        if _looks_like_secret(text) \
-                                and not text.startswith("EKDB_"):
-                            scores[text] = scores.get(text, 0) + 1
-    if not dex_count:
-        raise DoorbellError(
-            "Não achei o código do app (classes.dex) nesse arquivo. Envie o "
-            "pacote oficial do LiveHome/Aiwit (APK ou XAPK) baixado por "
-            "você, sem descompactar.")
-    candidates = sorted(scores, key=lambda k: (-scores[k], k))[:10]
-    return login_key, candidates
+                scanned += 1
+                if scanned > 400_000:
+                    break
+                has_app, has_cloud, has_socket = _group_markers(group)
+                has_login = "login" in group
+                if not (has_login or has_socket or has_cloud):
+                    continue
+                for text in group:
+                    if has_login and (has_app or has_cloud):
+                        add(login_scores, text, 14)
+                        add(socket_scores, text, 12)
+                    elif has_login:
+                        add(socket_scores, text, 8)
+                        add(login_scores, text, 6)
+                    if has_socket:
+                        add(socket_scores, text, 8)
+    login_candidates = _ranked_candidates(login_scores)
+    socket_candidates = _ranked_candidates(socket_scores)
+    # A mesma constante pode pontuar nos dois papéis; se ela é a melhor
+    # candidata de login com folga, não a deixe liderar o socket também.
+    if login_candidates and socket_candidates \
+            and login_candidates[0] == socket_candidates[0] \
+            and len(socket_candidates) > 1 \
+            and login_scores[login_candidates[0]] \
+            >= socket_scores[socket_candidates[0]] + 8:
+        socket_candidates = socket_candidates[1:] + socket_candidates[:1]
+    best_login = login_scores.get(login_candidates[0], 0) \
+        if login_candidates else 0
+    confidence = ("alta" if best_login >= 24 else
+                  "média" if best_login >= 14 else
+                  "baixa" if login_candidates else "nenhuma")
+    diagnostics = dict(meta)
+    diagnostics.update({
+        "dex_failed": dex_failed,
+        "app_names_found": sorted(app_names_found),
+        "cloud_marker_found": cloud_marker_found,
+        "login_candidates_count": len(login_candidates),
+        "socket_candidates_count": len(socket_candidates),
+        "login_confidence": confidence,
+    })
+    return {"login_candidates": login_candidates,
+            "socket_candidates": socket_candidates,
+            "variant": meta["variant"],
+            "diagnostics": diagnostics}
+
+def extract_doorbell_keys(package_bytes, filename=""):
+    """Compatibilidade: (melhor chave de login, candidatas do socket)."""
+    result = extract_doorbell_keys_detailed(package_bytes, filename)
+    login = result["login_candidates"][0] if result["login_candidates"] else ""
+    return login, result["socket_candidates"]
+
+def doorbell_package_message(result):
+    """Mensagem em português do que foi achado no pacote (sem chaves)."""
+    diag = result["diagnostics"]
+    variant = result["variant"]
+    variant_pt = {"kement": "Kement (com.eken.kement)",
+                  "doorbell": "LiveHome/Aiwit (com.eken.doorbell)"}.get(
+                      variant, "não identificada")
+    parts = ["Pacote lido: %s, %d arquivo(s) de código (DEX) lidos"
+             % (diag["format"], diag["dex_count"])]
+    if diag["nested_apks"]:
+        parts.append("%d APK(s) dentro do pacote" % diag["nested_apks"])
+    parts.append("variante %s" % variant_pt)
+    parts.append("chave de login: %s" % (
+        "encontrada (confiança %s, %d candidata(s) guardadas para tentar "
+        "em ordem)" % (diag["login_confidence"],
+                       diag["login_candidates_count"])
+        if diag["login_candidates_count"] else "NÃO encontrada"))
+    parts.append("chave do socket: %s" % (
+        "%d candidata(s) guardadas para tentar em ordem"
+        % diag["socket_candidates_count"]
+        if diag["socket_candidates_count"] else "NÃO encontrada"))
+    message = "; ".join(parts) + "."
+    for warning in diag.get("warnings") or []:
+        message += " " + warning
+    if not diag["dex_count"]:
+        message += (" Não achei o código do app (classes.dex) nesse "
+                    "arquivo. Envie o pacote oficial do LiveHome/Kement "
+                    "(APK, XAPK, APKS ou APKM) sem descompactar — ou "
+                    "selecione de uma vez todos os arquivos divididos "
+                    "(base.apk + splits).")
+    elif not diag["cloud_marker_found"] and not diag["app_names_found"]:
+        message += (" Esse pacote não tem cara do LiveHome/Kement (não "
+                    "achei o nome do app nem o endereço da nuvem dele). "
+                    "Confira se baixou o app certo: o da sua campainha é "
+                    "o LiveHome da variante Kement (com.eken.kement).")
+    elif not diag["login_candidates_count"] \
+            or not diag["socket_candidates_count"]:
+        message += (" Faltou parte das chaves. Tente o pacote oficial "
+                    "mais recente da variante Kement, sem descompactar; "
+                    "se o download vier dividido, selecione todos os "
+                    "arquivos de uma vez (base + splits) ou envie o ZIP "
+                    "com eles. Também dá para colar a chave que falta.")
+    else:
+        message += (" Chaves guardadas cifradas neste Umbrel. Agora teste "
+                    "o login da conta secundária: se a primeira candidata "
+                    "não servir, tento as outras em ordem sozinho.")
+    return message
 
 # --- Nuvem LiveHome: REST ---------------------------------------------------
 def doorbell_http_request(method, url, headers=None, data=None, timeout=15):
@@ -2658,15 +2999,39 @@ def doorbell_http_request(method, url, headers=None, data=None, timeout=15):
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read() if hasattr(exc, "read") else b""
 
-def _doorbell_headers(app_udid):
+def doorbell_variant(secrets_map=None):
+    variant = str((secrets_map or {}).get("app_variant") or "").strip()
+    return variant if variant in DOORBELL_VARIANTS else DOORBELL_DEFAULT_VARIANT
+
+def _doorbell_headers(app_udid, variant=None):
+    info = DOORBELL_VARIANTS.get(variant or DOORBELL_DEFAULT_VARIANT,
+                                 DOORBELL_VARIANTS[DOORBELL_DEFAULT_VARIANT])
     return {
-        "AppName": "LiveHome",
+        "AppName": info["app_name"],
         "AppLang": "en",
-        "AppVersion": DOORBELL_APP_VERSION,
+        "AppVersion": info["app_version"],
         "AppID": app_udid,
         "OS": "2",
         "User-Agent": "okhttp/4.9.0",
     }
+
+def doorbell_login_candidates(secrets_map):
+    candidates = [str(c) for c in (secrets_map.get("login_candidates") or [])
+                  if str(c).strip()]
+    single = (secrets_map.get("login_key") or "").strip()
+    if single and single not in candidates:
+        candidates.insert(0, single)
+    return candidates
+
+def _promote_login_candidate(candidate, variant, secrets_map):
+    candidates = doorbell_login_candidates(secrets_map)
+    if candidates and candidates[0] != candidate:
+        candidates = [candidate] + [c for c in candidates if c != candidate]
+        doorbell_save_secret("login_candidates", candidates)
+    if (secrets_map.get("login_key") or "") != candidate:
+        doorbell_save_secret("login_key", candidate)
+    if variant and (secrets_map.get("app_variant") or "") != variant:
+        doorbell_save_secret("app_variant", variant)
 
 def _doorbell_json(method, url, headers=None, data=None, timeout=15):
     status, body = doorbell_http_request(method, url, headers, data, timeout)
@@ -2685,7 +3050,8 @@ def doorbell_missing_parts(secrets_map):
         missing.append("o e-mail da conta secundária")
     if not secrets_map.get("password"):
         missing.append("a senha da conta secundária")
-    if not secrets_map.get("login_key"):
+    if not secrets_map.get("login_key") \
+            and not secrets_map.get("login_candidates"):
         missing.append("a chave de assinatura do login (passo 3)")
     if not secrets_map.get("socket_key") \
             and not secrets_map.get("socket_candidates"):
@@ -2697,8 +3063,11 @@ def doorbell_configured(secrets_map=None):
     return not doorbell_missing_parts(secrets_map)
 
 def doorbell_rest_login(secrets_map=None):
-    """Login REST + check_session. Devolve (session_id, ip, porta, payload
-    do check_session). Erros em português nomeando conta/senha/chaves."""
+    """Login REST + check_session. Tenta as candidatas da chave de login
+    em ordem (e, se a nuvem recusar todas, a outra identidade de app uma
+    vez), promovendo a combinação que funcionar. Devolve (session_id, ip,
+    porta, payload do check_session). Erros em português nomeando
+    conta/senha/chaves, sem expor chave nenhuma."""
     secrets_map = secrets_map if secrets_map is not None else doorbell_secrets()
     missing = doorbell_missing_parts(secrets_map)
     if missing:
@@ -2707,37 +3076,56 @@ def doorbell_rest_login(secrets_map=None):
             "da aba Campainha aqui no painel.")
     email = secrets_map["email"].strip()
     app_udid = doorbell_app_udid(secrets_map)
-    sign_source = "%s/%s%s" % (email, secrets_map["password"],
-                               secrets_map["login_key"])
-    form = urllib.parse.urlencode({
-        "username": email,
-        "password": secrets_map["password"],
-        "pushToken": "pushToken",
-        "sign": hashlib.md5(sign_source.encode("utf-8")).hexdigest(),
-        "appSn": app_udid,
-    }).encode("utf-8")
-    headers = dict(_doorbell_headers(app_udid),
-                   **{"Content-Type": "application/x-www-form-urlencoded"})
-    try:
-        _status, payload = _doorbell_json(
-            "POST", DOORBELL_API_BASE + "app_group/login", headers, form)
-    except Exception:
-        raise DoorbellError(
-            "Não consegui falar com a nuvem LiveHome agora. Confira a "
-            "internet do Umbrel e tente de novo.")
-    session_id = str((payload.get("content") or {}).get("session_id") or "")
-    if not _result_ok(payload) or not session_id:
+    variant = doorbell_variant(secrets_map)
+    other = "doorbell" if variant == "kement" else "kement"
+    session_id = ""
+    used_candidate = ""
+    used_variant = variant
+    for try_variant in (variant, other):
+        for candidate in doorbell_login_candidates(secrets_map):
+            sign_source = "%s/%s%s" % (email, secrets_map["password"],
+                                       candidate)
+            form = urllib.parse.urlencode({
+                "username": email,
+                "password": secrets_map["password"],
+                "pushToken": "pushToken",
+                "sign": hashlib.md5(sign_source.encode("utf-8")).hexdigest(),
+                "appSn": app_udid,
+            }).encode("utf-8")
+            headers = dict(_doorbell_headers(app_udid, try_variant),
+                           **{"Content-Type":
+                              "application/x-www-form-urlencoded"})
+            try:
+                _status, payload = _doorbell_json(
+                    "POST", DOORBELL_API_BASE + "app_group/login",
+                    headers, form)
+            except Exception:
+                raise DoorbellError(
+                    "Não consegui falar com a nuvem LiveHome agora. "
+                    "Confira a internet do Umbrel e tente de novo.")
+            session_id = str((payload.get("content") or {}).get(
+                "session_id") or "")
+            if _result_ok(payload) and session_id:
+                used_candidate = candidate
+                used_variant = try_variant
+                break
+            session_id = ""
+        if session_id:
+            break
+    if not session_id:
         raise DoorbellError(
             "A nuvem LiveHome recusou o login da conta secundária %s. "
             "Confira o e-mail e a senha DA CONTA SECUNDÁRIA (a nova, não a "
             "do proprietário) e se as chaves vieram do pacote oficial "
-            "atual do LiveHome (passo 3)." % mask_email(email))
+            "atual do LiveHome/Kement (passo 3; a sua variante é a "
+            "Kement, com.eken.kement)." % mask_email(email))
+    _promote_login_candidate(used_candidate, used_variant, secrets_map)
     url = "%scheck_session/%s/%s" % (
         DOORBELL_API_BASE, urllib.parse.quote(session_id, safe=""),
         urllib.parse.quote(app_udid, safe=""))
     try:
         _status, check = _doorbell_json(
-            "GET", url, _doorbell_headers(app_udid))
+            "GET", url, _doorbell_headers(app_udid, used_variant))
     except Exception:
         raise DoorbellError(
             "Entrei na conta secundária, mas a nuvem não respondeu ao "
@@ -2830,7 +3218,7 @@ def _socket_login_once(host, port, secrets_map, session_hint=""):
             line_sock.send_json({
                 "cmd": "login", "udid": app_udid, "username": email,
                 "pushToken": "pushToken", "lang": "en",
-                "AppName": "LiveHome", "k": token})
+                "AppName": DOORBELL_VARIANTS[doorbell_variant(secrets_map)]["app_name"], "k": token})
             deadline = time.time() + 20
             while time.time() < deadline:
                 message = line_sock.read_json(timeout=5)
@@ -3054,7 +3442,8 @@ def _oss_signed_headers(bucket, key, access_key_id, access_key_secret,
 def doorbell_download_photo(session_id, app_udid, device_udid, event_time):
     """Procura a miniatura do evento na nuvem e baixa. Devolve bytes JPEG
     ou None se a nuvem não tiver foto/clipe (ex.: sem assinatura)."""
-    headers = _doorbell_headers(app_udid)
+    headers = _doorbell_headers(app_udid,
+                                doorbell_variant(doorbell_secrets()))
     items = []
     for day_offset in (0, 1):
         day = (event_time + timedelta(days=day_offset)).strftime("%Y%m%d")
@@ -3466,7 +3855,11 @@ def doorbell_payload():
         "last_error": last_error,
         "account_email_masked": mask_email(secrets_map.get("email")),
         "has_password": bool(secrets_map.get("password")),
-        "has_login_key": bool(secrets_map.get("login_key")),
+        "has_login_key": bool(secrets_map.get("login_key")
+                              or secrets_map.get("login_candidates")),
+        "login_candidates_count": len(doorbell_login_candidates(secrets_map)),
+        "socket_candidates_count": len(doorbell_socket_candidates(secrets_map)),
+        "app_variant": doorbell_variant(secrets_map),
         "has_socket_key": bool(secrets_map.get("socket_key")
                                or secrets_map.get("socket_candidates")),
         "has_qr": bool(secrets_map.get("qr")),
@@ -3533,7 +3926,7 @@ def doorbell_try_accept_share():
     if hint:
         fields.setdefault("udid", hint)
         fields.setdefault("device_udid", hint)
-    headers = dict(_doorbell_headers(app_udid),
+    headers = dict(_doorbell_headers(app_udid, doorbell_variant(secrets_map)),
                    **{"Content-Type": "application/x-www-form-urlencoded"})
     for endpoint in ("app_group/share_device", "app_share_device",
                      "share_device", "app_group/accept_share"):
@@ -3736,7 +4129,7 @@ PWA_MANIFEST = {
 }
 
 SERVICE_WORKER_JS = r"""
-const CACHE = 'cameras-shell-v1.5.0';
+const CACHE = 'cameras-shell-v1.5.1';
 const SHELL = ['/', '/manifest.webmanifest', '/icons/icon-192.png',
                '/icons/icon-512.png', '/icons/icon-maskable-512.png'];
 self.addEventListener('install', e => {
@@ -4076,69 +4469,94 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_doorbell_upload(self, path):
         if path == "/api/doorbell/package":
+            filename = os.path.basename(
+                urllib.parse.unquote(self.headers.get("X-Filename") or ""))
             body = self.read_raw_body(DOORBELL_PACKAGE_LIMIT)
+            empty_diag = {"format": "desconhecido", "dex_count": 0,
+                          "nested_apks": 0, "splits": 0,
+                          "login_candidates_count": 0,
+                          "socket_candidates_count": 0,
+                          "login_confidence": "nenhuma", "variant": "",
+                          "app_names_found": [], "cloud_marker_found": False,
+                          "warnings": []}
             if body is None:
                 self.send_json({"ok": False, "found_login_key": False,
                                 "found_socket_key": False,
                                 "socket_candidates_count": 0,
+                                "login_candidates_count": 0,
+                                "diagnostics": empty_diag,
                                 "message_pt": "Arquivo grande demais "
-                                "(limite de 90 MB). Envie o APK/XAPK "
-                                "oficial do LiveHome sem descompactar."}, 413)
+                                "(limite de 120 MB por arquivo). Envie o "
+                                "pacote oficial do LiveHome/Kement sem "
+                                "descompactar; se ele vier dividido, "
+                                "selecione os arquivos menores (base + "
+                                "splits) de uma vez."}, 413)
                 return
             if not body:
                 self.send_json({"ok": False, "found_login_key": False,
                                 "found_socket_key": False,
                                 "socket_candidates_count": 0,
+                                "login_candidates_count": 0,
+                                "diagnostics": empty_diag,
                                 "message_pt": "Nenhum arquivo recebido. "
-                                "Escolha o APK/XAPK oficial do LiveHome "
-                                "baixado por você."}, 400)
+                                "Escolha o pacote oficial do LiveHome/"
+                                "Kement baixado por você."}, 400)
                 return
             try:
-                login_key, candidates = extract_doorbell_keys(body)
-            except DoorbellError as exc:
-                self.send_json({"ok": False, "found_login_key": False,
-                                "found_socket_key": False,
-                                "socket_candidates_count": 0,
-                                "message_pt": str(exc)})
-                return
+                result = extract_doorbell_keys_detailed(body, filename)
             except Exception:
                 self.send_json({"ok": False, "found_login_key": False,
                                 "found_socket_key": False,
                                 "socket_candidates_count": 0,
-                                "message_pt": "Não consegui ler esse pacote. "
-                                "Confira se é o APK/XAPK oficial do "
-                                "LiveHome/Aiwit, baixado por você e sem "
-                                "descompactar."})
+                                "login_candidates_count": 0,
+                                "diagnostics": empty_diag,
+                                "message_pt": "Não consegui ler esse "
+                                "pacote. Confira se é o pacote oficial do "
+                                "LiveHome/Kement (APK, XAPK, APKS ou "
+                                "APKM), baixado por você e sem "
+                                "descompactar — e me mande um print desta "
+                                "mensagem se repetir."})
                 return
-            if login_key:
-                doorbell_save_secret("login_key", login_key)
-            if candidates:
-                doorbell_save_secret("socket_candidates", candidates)
-                doorbell_save_secret("socket_key", candidates[0])
-            log("Campainha: chaves extraídas localmente do pacote "
-                "(login: %s, candidatas do socket: %d)"
-                % ("sim" if login_key else "não", len(candidates)))
-            if login_key and candidates:
-                message = ("Chaves encontradas e guardadas cifradas neste "
-                           "Umbrel. Se houver mais de uma candidata do "
-                           "socket, tento em ordem ao conectar e guardo a "
-                           "que funcionar. Agora teste o login da conta "
-                           "secundária.")
-            elif login_key or candidates:
-                message = ("Encontrei só parte das chaves nesse pacote. "
-                           "Tente o pacote oficial mais recente do "
-                           "LiveHome, ou cole a chave que falta no passo 3.")
-            else:
-                message = ("Não encontrei as chaves nesse pacote. Confira "
-                           "se é o app oficial LiveHome/Aiwit (não um "
-                           "atalho nem outro app) e tente a versão mais "
-                           "recente.")
+            # Acumula com o que já havia (vários arquivos/splits enviados
+            # em sequência): as candidatas novas vêm primeiro, sem apagar
+            # as antigas, e a que funcionar no login é promovida.
+            secrets_map = doorbell_secrets()
+            def merged(new_list, old_list):
+                out = []
+                for item in list(new_list) + list(old_list):
+                    if item and item not in out:
+                        out.append(item)
+                return out[:10]
+            login_candidates = merged(
+                result["login_candidates"],
+                doorbell_login_candidates(secrets_map))
+            socket_candidates = merged(
+                result["socket_candidates"],
+                doorbell_socket_candidates(secrets_map))
+            if login_candidates:
+                doorbell_save_secret("login_candidates", login_candidates)
+                doorbell_save_secret("login_key", login_candidates[0])
+            if socket_candidates:
+                doorbell_save_secret("socket_candidates", socket_candidates)
+                doorbell_save_secret("socket_key", socket_candidates[0])
+            if result["variant"]:
+                doorbell_save_secret("app_variant", result["variant"])
+            diag = result["diagnostics"]
+            log("Campainha: pacote lido localmente (formato %s, DEX %d, "
+                "variante %s, candidatas login %d, socket %d)"
+                % (diag["format"], diag["dex_count"],
+                   result["variant"] or "?", len(login_candidates),
+                   len(socket_candidates)))
             self.send_json({
-                "ok": bool(login_key and candidates),
-                "found_login_key": bool(login_key),
-                "found_socket_key": bool(candidates),
-                "socket_candidates_count": len(candidates),
-                "message_pt": message})
+                "ok": bool(result["login_candidates"]
+                           and result["socket_candidates"]),
+                "found_login_key": bool(result["login_candidates"]),
+                "found_socket_key": bool(result["socket_candidates"]),
+                "login_candidates_count": len(login_candidates),
+                "socket_candidates_count": len(socket_candidates),
+                "variant": result["variant"],
+                "diagnostics": diag,
+                "message_pt": doorbell_package_message(result)})
             return
         # /api/doorbell/qr-image
         body = self.read_raw_body(DOORBELL_QR_IMAGE_LIMIT)
@@ -4188,6 +4606,11 @@ class Handler(BaseHTTPRequestHandler):
                     doorbell_save_secret(field, value)
                     if field == "socket_key":
                         doorbell_save_secret("socket_candidates", [value])
+                    if field == "login_key":
+                        doorbell_save_secret("login_candidates", [value])
+            variant = str(data.get("app_variant") or "").strip()
+            if variant in DOORBELL_VARIANTS:
+                doorbell_save_secret("app_variant", variant)
             new_settings = data.get("settings")
             if isinstance(new_settings, dict):
                 picked = {k: v for k, v in new_settings.items()
@@ -4783,9 +5206,10 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <p><button class="act" onclick="saveDoorbellAccount()">Salvar conta secundária</button>
 <button class="act alt" onclick="testDoorbellLogin()">Testar login</button></p>
 <h3>Passo 3 — Chaves do app (extraídas aqui, sem sair do Umbrel)</h3>
-<p>Baixe você mesmo o pacote oficial do LiveHome/Aiwit (<b>APK ou XAPK</b>) e envie aqui: eu extraio as duas chaves <b>localmente, neste Umbrel</b>, e guardo cifradas. O arquivo não é guardado nem enviado para lugar nenhum.</p>
-<label>Pacote oficial do LiveHome (APK/XAPK/DEX, até 90 MB)</label>
-<input id="db-package" type="file" accept=".apk,.xapk,.dex">
+<p>A sua campainha usa a variante <b>Kement</b> do LiveHome (pacote <code>com.eken.kement</code>). Baixe você mesmo o pacote oficial dessa variante — por exemplo o <b>XAPK do LiveHome/Kement</b> num site de APKs de sua confiança, conferindo se o pacote é <code>com.eken.kement</code> — e envie aqui <b>sem descompactar</b>: eu extraio as duas chaves <b>localmente, neste Umbrel</b>, e guardo cifradas. O arquivo não é guardado nem enviado para lugar nenhum.</p>
+<p>Aceito <b>APK, XAPK, APKS, APKM, ZIP ou DEX</b> (até 120 MB por arquivo). Se o download vier <b>dividido</b> (base.apk + split_*.apk), selecione <b>todos os arquivos de uma vez</b> aqui embaixo, ou envie o ZIP/XAPK com eles dentro. Se der erro, a mensagem diz o que foi achado no pacote — me mande um print dela.</p>
+<label>Pacote oficial do LiveHome/Kement (pode selecionar vários arquivos)</label>
+<input id="db-package" type="file" multiple accept=".apk,.xapk,.apks,.apkm,.zip,.dex">
 <p><button class="act" onclick="uploadDoorbellPackage()">Enviar pacote e extrair chaves</button></p>
 <details><summary><b>Ou colar as chaves à mão</b></summary>
 <label>Chave de assinatura do login</label><input id="db-login-key" autocomplete="off">
@@ -5161,8 +5585,9 @@ function renderDoorbell(){
     <p><small>
     Conta secundária: ${d.account_email_masked?esc(d.account_email_masked):'não informada'} •
     Senha: ${d.has_password?'salva':'falta'} •
-    Chave de login: ${d.has_login_key?'salva':'falta'} •
-    Chave do socket: ${d.has_socket_key?'salva':'falta'} •
+    Chave de login: ${d.has_login_key?('salva'+(d.login_candidates_count>1?' ('+d.login_candidates_count+' candidatas)':'')):'falta'} •
+    Chave do socket: ${d.has_socket_key?('salva'+(d.socket_candidates_count>1?' ('+d.socket_candidates_count+' candidatas)':'')):'falta'} •
+    Variante do app: ${d.app_variant==='doorbell'?'LiveHome/Aiwit':'Kement'} •
     QR: ${d.has_qr?('salvo ('+esc(d.qr_masked)+')'):'não enviado'}<br>
     Aparelho: ${dev.found?'encontrado na conta secundária':'ainda não aparece na conta secundária'} •
     ${dev.online?'online':'offline'}${dev.last_seen?' • visto por último '+esc(String(dev.last_seen).replace('T',' ')):''}<br>
@@ -5216,14 +5641,19 @@ async function testDoorbellLogin(){
   }catch(e){doorbellMsg(e.message);}
 }
 async function uploadDoorbellPackage(){
-  const file=$('db-package').files[0];
-  if(!file){doorbellMsg('Escolha primeiro o arquivo APK/XAPK oficial do LiveHome.');return;}
-  doorbellMsg('Enviando o pacote e extraindo as chaves aqui no Umbrel…');
-  try{
-    const r=await api('/api/doorbell/package',{method:'POST',
-      headers:{'Content-Type':'application/octet-stream'},body:file});
-    doorbellMsg((r.ok?'✅ ':'⚠ ')+r.message_pt);loadDoorbell();
-  }catch(e){doorbellMsg(e.message);}
+  const files=[...$('db-package').files];
+  if(!files.length){doorbellMsg('Escolha primeiro o pacote oficial do LiveHome/Kement (APK, XAPK, APKS, APKM ou ZIP; pode selecionar vários arquivos divididos de uma vez).');return;}
+  let last=null;
+  for(let i=0;i<files.length;i++){
+    doorbellMsg('Enviando '+(i+1)+' de '+files.length+' ('+files[i].name+') e extraindo as chaves aqui no Umbrel…');
+    try{
+      last=await api('/api/doorbell/package',{method:'POST',
+        headers:{'Content-Type':'application/octet-stream',
+                 'X-Filename':encodeURIComponent(files[i].name)},
+        body:files[i]});
+    }catch(e){doorbellMsg(e.message);return;}
+  }
+  doorbellMsg((last.ok?'✅ ':'⚠ ')+last.message_pt);loadDoorbell();
 }
 async function saveDoorbellQr(){
   try{
