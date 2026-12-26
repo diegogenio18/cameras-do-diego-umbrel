@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Câmeras do Diego — app completo para o Umbrel (v1.5.1).
+"""Câmeras do Diego — app completo para o Umbrel (v1.5.2).
 
 Recebe as 5 câmeras Yoosee via RTSP (Conexão NVR), detecta pessoa, carro e
 animal de forma leve (movimento acorda a análise; SSD MobileNet v1 COCO no
 OpenCV DNN confirma, com HOG de reserva só para pessoa), grava eventos e/ou
 24 horas com ffmpeg sem recodificar, controla cota de espaço e envia clipes
 ao Google Drive via rclone quando configurado pelo próprio Diego.
+
+v1.5.2: conexão da campainha Kement com diagnóstico por etapa (login REST
+separado do canal de avisos/socket), combinações limitadas de identidade
+(Kement/LiveHome/Aiwit) x candidatas das duas chaves x servidores da
+resposta, parse tolerante da resposta da nuvem, extração também de
+bibliotecas nativas/assets do pacote e botão Testar conexão no passo 5.
+Nenhum segredo aparece no diagnóstico, na interface ou no log.
 
 v1.5.1: extração de chaves da campainha robusta para a variante Kement
 (com.eken.kement, a do Diego) e para pacotes divididos: XAPK/APKS/APKM/ZIP
@@ -81,7 +88,7 @@ from datetime import datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8765"))
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -2189,6 +2196,22 @@ DOORBELL_VARIANTS = {
 }
 DOORBELL_DEFAULT_VARIANT = "kement"
 DOORBELL_APP_VERSION = DOORBELL_VARIANTS[DOORBELL_DEFAULT_VARIANT]["app_version"]
+# Identidades plausíveis do cliente (AppName/AppVersion). A variante
+# Kement pode se apresentar como "Kement" ou "LiveHome" (o nome visível do
+# app); a outra variante como "LiveHome" ou "Aiwit". Tentamos combinações
+# ORDENADAS e LIMITADAS com as candidatas e promovemos a que funcionar.
+DOORBELL_IDENTITIES = (
+    {"variant": "kement", "app_name": "LiveHome", "app_version": "2.3.2"},
+    {"variant": "kement", "app_name": "Kement", "app_version": "2.3.2"},
+    {"variant": "doorbell", "app_name": "LiveHome", "app_version": "2.6.2"},
+    {"variant": "doorbell", "app_name": "Aiwit", "app_version": "2.6.2"},
+)
+DOORBELL_ATTEMPT_PAUSE = 0.35       # pausa entre tentativas (anti-tempestade)
+DOORBELL_REST_TIMEOUT = 15
+DOORBELL_SOCKET_CONNECT_TIMEOUT = 8
+DOORBELL_SOCKET_RESPONSE_TIMEOUT = 8
+DOORBELL_MAX_REST_ATTEMPTS = 24
+DOORBELL_MAX_SOCKET_ATTEMPTS = 28
 DOORBELL_DEDUP_SECONDS = 20
 DOORBELL_PHOTO_DELAYS = (10, 10, 20, 30, 20)   # ~10s após o evento, até ~90s
 DOORBELL_PACKAGE_LIMIT = 120 * 1024 * 1024
@@ -2206,6 +2229,7 @@ DOORBELL_SECRET_KEYS = {
     "login_candidates": "doorbell_secret_login_candidates",
     "socket_key": "doorbell_secret_socket_key",
     "app_variant": "doorbell_secret_app_variant",
+    "app_identity": "doorbell_secret_app_identity",
     "socket_candidates": "doorbell_secret_socket_candidates",
     "qr": "doorbell_secret_qr",
     "qr_fields": "doorbell_secret_qr_fields",
@@ -2222,6 +2246,122 @@ class DoorbellError(Exception):
 
 class DoorbellKickout(DoorbellError):
     """A nuvem derrubou a sessão (kickout-app): outra entrada na conta."""
+
+# --- Diagnóstico seguro da conexão (v1.5.2) --------------------------------
+# Registra em que etapa parou (login REST, check_session, socket, aparelho)
+# e o resultado de cada tentativa por ÍNDICE de candidata/identidade, com
+# códigos da nuvem e tempos. Nunca guarda e-mail, senha, chaves, sessão, QR
+# nem identificador de aparelho; host público do servidor de avisos pode
+# aparecer (é endereço da nuvem, não dado do Diego), host privado é
+# mascarado.
+_doorbell_diag_lock = threading.Lock()
+_doorbell_last_diagnostic = {}
+
+def _diag_safe_code(value):
+    text = str(value if value is not None else "").strip()
+    return text if re.fullmatch(r"-?\d{1,8}(\.\d+)?", text) else ""
+
+def _diag_safe_cmd(value):
+    text = str(value or "").strip()
+    return text if re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", text) else ""
+
+def _diag_safe_host(host):
+    host = str(host or "").strip().strip("[]")
+    if not host:
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+        return host if ip.is_global else "***"
+    except ValueError:
+        pass
+    return host if re.fullmatch(
+        r"[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-]+)+", host) else "***"
+
+def doorbell_new_diagnostic(origin="conexão"):
+    return {"origin": origin, "started_at": datetime.now().isoformat(
+                timespec="seconds"),
+            "stage": "início", "ok": False, "attempts": [],
+            "summary_pt": "", "guidance_pt": ""}
+
+def _diag_attempt(diag, stage, result, identity="", candidate_index=None,
+                  server_index=None, host="", port=0, code="", cmd="",
+                  elapsed_ms=None, detail=""):
+    if diag is None:
+        return
+    entry = {"stage": stage, "result": result}
+    if identity:
+        entry["identity"] = identity
+    if candidate_index is not None:
+        entry["candidate"] = int(candidate_index) + 1
+    if server_index is not None:
+        entry["server"] = int(server_index) + 1
+    safe_host = _diag_safe_host(host)
+    if safe_host:
+        entry["host"] = safe_host
+    if port:
+        entry["port"] = int(port)
+    if _diag_safe_code(code):
+        entry["code"] = _diag_safe_code(code)
+    if _diag_safe_cmd(cmd):
+        entry["cmd"] = _diag_safe_cmd(cmd)
+    if elapsed_ms is not None:
+        entry["elapsed_ms"] = int(elapsed_ms)
+    if detail:
+        entry["detail"] = str(detail)[:160]
+    diag["attempts"].append(entry)
+
+_STAGE_PT = {"rest": "login da conta secundária (REST)",
+             "check": "preparação da conexão (check_session)",
+             "socket": "canal de avisos (socket)",
+             "device": "aparelho na conta secundária",
+             "config": "configuração"}
+
+def doorbell_diagnostic_lines(diag):
+    """Linhas em português do diagnóstico, seguras para print."""
+    if not diag:
+        return []
+    lines = []
+    for entry in diag.get("attempts") or []:
+        stage = _STAGE_PT.get(entry.get("stage"), entry.get("stage") or "")
+        bits = [stage]
+        if entry.get("identity"):
+            bits.append("identidade %s" % entry["identity"])
+        if entry.get("candidate"):
+            bits.append("candidata %d" % entry["candidate"])
+        if entry.get("server"):
+            bits.append("servidor %d" % entry["server"])
+        if entry.get("host"):
+            bits.append("%s:%s" % (entry["host"], entry.get("port") or "?"))
+        bits.append(str(entry.get("result") or ""))
+        if entry.get("code"):
+            bits.append("código %s" % entry["code"])
+        if entry.get("cmd"):
+            bits.append("comando %s" % entry["cmd"])
+        if entry.get("elapsed_ms") is not None:
+            bits.append("%d ms" % entry["elapsed_ms"])
+        if entry.get("detail"):
+            bits.append(str(entry["detail"]))
+        lines.append(" • ".join(b for b in bits if b))
+    if diag.get("summary_pt"):
+        lines.append(diag["summary_pt"])
+    if diag.get("guidance_pt"):
+        lines.append(diag["guidance_pt"])
+    return lines
+
+def doorbell_store_diagnostic(diag):
+    """Guarda o último diagnóstico (memória) e loga o resumo seguro."""
+    if not diag:
+        return
+    diag["lines_pt"] = doorbell_diagnostic_lines(diag)
+    with _doorbell_diag_lock:
+        _doorbell_last_diagnostic.clear()
+        _doorbell_last_diagnostic.update(diag)
+    for line in diag["lines_pt"]:
+        log("Campainha diagnóstico: %s" % line)
+
+def doorbell_last_diagnostic():
+    with _doorbell_diag_lock:
+        return dict(_doorbell_last_diagnostic)
 
 def _settings_raw_get(key):
     try:
@@ -2542,8 +2682,9 @@ def _looks_like_secret(text):
 def _group_markers(group):
     """(tem_nome_do_app, tem_marcador_da_nuvem, tem_comando_do_socket)"""
     lowered = [str(t).strip().lower() for t in group]
-    has_app = any(t in _DOORBELL_APP_NAMES for t in lowered)
     joined = "\n".join(lowered)
+    has_app = any(t in _DOORBELL_APP_NAMES for t in lowered) or any(
+        name in joined for name in ("eken", "kement", "livehome", "aiwit"))
     has_cloud = any(m in joined for m in _DOORBELL_CLOUD_MARKERS)
     has_socket = any(m in joined for m in _DOORBELL_SOCKET_MARKERS)
     return has_app, has_cloud, has_socket
@@ -2586,6 +2727,27 @@ class _DexStrings:
             if not byte & 0x80:
                 return result, off
 
+    def _skip_encoded_value(self, off):
+        """Pula um encoded_value (array/anotação aninhados inclusive)."""
+        header = self.data[off]
+        off += 1
+        vtype, arg = header & 0x1F, header >> 5
+        if vtype == 0x1C:
+            size, off = self._uleb(off)
+            for _ in range(size):
+                off = self._skip_encoded_value(off)
+            return off
+        if vtype == 0x1D:
+            _type_idx, off = self._uleb(off)
+            size, off = self._uleb(off)
+            for _ in range(size):
+                _name_idx, off = self._uleb(off)
+                off = self._skip_encoded_value(off)
+            return off
+        if vtype in (0x1E, 0x1F):
+            return off
+        return off + arg + 1
+
     def _read_string(self, i):
         off = struct.unpack_from("<I", self.data,
                                  self.strings_off + 4 * i)[0]
@@ -2593,8 +2755,22 @@ class _DexStrings:
         end = self.data.index(b"\x00", off)
         return self.data[off:end].decode("utf-8", "replace")
 
+    def _class_name(self, class_idx):
+        """Descritor da classe (ex.: Lcom/eken/.../Login;), se legível."""
+        try:
+            if class_idx >= self.n_types:
+                return ""
+            string_idx = struct.unpack_from(
+                "<I", self.data, self.types_off + 4 * class_idx)[0]
+            if string_idx < self.n_strings:
+                return self.strings[string_idx]
+        except (IndexError, struct.error):
+            pass
+        return ""
+
     def static_string_groups(self):
-        """Uma lista de strings por classe (valores static final)."""
+        """Uma lista de strings por classe (valores static final).
+        O descritor da classe entra no grupo como marcador de contexto."""
         data = self.data
         for c in range(self.n_classes):
             base = self.classes_off + 32 * c
@@ -2619,17 +2795,31 @@ class _DexStrings:
                     elif vtype in (0x00, 0x02, 0x03, 0x04, 0x06, 0x10,
                                    0x11, 0x18, 0x19, 0x1A, 0x1B):
                         off += arg + 1
-                    else:                        # array/anotação: para aqui
+                    elif vtype == 0x1C:          # array: pula os itens
+                        size, off = self._uleb(off)
+                        for _i in range(size):
+                            off = self._skip_encoded_value(off)
+                    elif vtype == 0x1D:          # anotação: pula elementos
+                        _type_idx, off = self._uleb(off)
+                        size, off = self._uleb(off)
+                        for _i in range(size):
+                            _name_idx, off = self._uleb(off)
+                            off = self._skip_encoded_value(off)
+                    else:
                         break
             except (IndexError, struct.error):
                 continue
             if found:
-                yield found
+                name = self._class_name(class_idx)
+                yield ([name] + found) if name else found
 
     def method_string_groups(self):
         """Conjunto de strings carregadas (const-string) em cada método."""
         data = self.data
         for c in range(self.n_classes):
+            class_idx = struct.unpack_from(
+                "<I", data, self.classes_off + 32 * c)[0]
+            class_name = self._class_name(class_idx)
             class_data_off = struct.unpack_from(
                 "<I", data, self.classes_off + 32 * c + 24)[0]
             if not class_data_off:
@@ -2648,7 +2838,10 @@ class _DexStrings:
                         _flags, off = self._uleb(off)
                         code_off, off = self._uleb(off)
                         if code_off:
-                            yield self._const_strings(code_off)
+                            group = self._const_strings(code_off)
+                            if class_name:
+                                group.add(class_name)
+                            yield group
             except (IndexError, struct.error):
                 continue
 
@@ -2681,6 +2874,9 @@ _PKG_MAX_DEX_BYTES = 120 * 1024 * 1024
 _PKG_MAX_TOTAL_DEX = 250 * 1024 * 1024
 _PKG_MAX_NESTED_BYTES = 300 * 1024 * 1024
 _PKG_MAX_DECLARED_TOTAL = 900 * 1024 * 1024
+_PKG_MAX_TEXT_FILES = 80
+_PKG_MAX_TEXT_FILE = 40 * 1024 * 1024
+_PKG_MAX_TOTAL_TEXT = 120 * 1024 * 1024
 
 def _read_zip_entry_capped(archive, info, cap):
     """Lê uma entrada em fluxo, parando no teto (cabeçalho pode mentir)."""
@@ -2697,28 +2893,33 @@ def _read_zip_entry_capped(archive, info, cap):
             chunks.append(chunk)
     return b"".join(chunks)
 
-def _package_dex_blobs(data, filename=""):
-    """Varre o pacote e devolve ([(nome, bytes DEX)], diagnóstico).
+def _package_blobs(data, filename=""):
+    """Varre o pacote e devolve (DEXs, textos, diagnóstico).
 
     Aceita DEX solto e ZIP/APK/XAPK/APKS/APKM com classes*.dex na raiz ou
     em subpasta e APKs aninhados (base/splits) em qualquer pasta, até a
-    profundidade e os tetos acima. O diagnóstico nunca traz as chaves."""
+    profundidade e os tetos acima. v1.5.2: também recolhe bibliotecas
+    nativas (lib/*.so) e recursos de texto (assets/, res/raw) para leitura
+    de strings — as chaves podem morar fora do DEX. Só leitura, com tetos.
+    O diagnóstico nunca traz as chaves."""
     meta = {"format": "desconhecido", "entries": 0, "nested_apks": 0,
             "splits": 0, "dex_count": 0, "dex_bytes": 0, "skipped": 0,
+            "native_files": 0, "asset_files": 0,
             "variant": "", "warnings": []}
     ext = os.path.splitext(str(filename or ""))[1].lower()
     if data[:4] == b"dex\n":
         meta.update(format="DEX solto", dex_count=1, dex_bytes=len(data))
-        return [("classes.dex", data)], meta
+        return [("classes.dex", data)], [], meta
     if data[:2] != b"PK":
         meta["warnings"].append(
             "O arquivo não parece um pacote Android (APK/XAPK/APKS/APKM/"
             "ZIP/DEX). Confira se baixou o pacote oficial do LiveHome/"
             "Kement e envie sem descompactar.")
-        return [], meta
+        return [], [], meta
     dexes = []
+    texts = []
     state = {"entries": 0, "nested": 0, "nested_bytes": 0,
-              "dex_bytes": 0, "declared": 0}
+              "dex_bytes": 0, "declared": 0, "text_bytes": 0}
     hints = []
 
     def walk(blob, depth, prefix):
@@ -2774,6 +2975,30 @@ def _package_dex_blobs(data, filename=""):
                         continue
                     state["dex_bytes"] += len(blob_dex)
                     dexes.append((prefix + name, blob_dex))
+                elif (lower.endswith(".so")
+                        or "/assets/" in "/" + lower
+                        or lower.startswith("assets/")
+                        or "/res/raw/" in "/" + lower) \
+                        and not lower.endswith((".png", ".jpg", ".jpeg",
+                                                ".gif", ".webp", ".mp3",
+                                                ".mp4", ".ttf", ".otf",
+                                                ".woff", ".woff2")):
+                    if len(texts) >= _PKG_MAX_TEXT_FILES \
+                            or info.file_size > _PKG_MAX_TEXT_FILE \
+                            or state["text_bytes"] + info.file_size \
+                            > _PKG_MAX_TOTAL_TEXT:
+                        meta["skipped"] += 1
+                        continue
+                    blob_text = _read_zip_entry_capped(
+                        archive, info, _PKG_MAX_TEXT_FILE)
+                    if blob_text is None:
+                        meta["skipped"] += 1
+                        continue
+                    state["text_bytes"] += len(blob_text)
+                    kind = "native" if lower.endswith(".so") else "asset"
+                    texts.append((prefix + name, kind, blob_text))
+                    meta["native_files" if kind == "native"
+                         else "asset_files"] += 1
                 elif lower.endswith((".apk", ".xapk", ".apks", ".apkm")):
                     if depth >= _PKG_MAX_DEPTH \
                             or state["nested"] >= _PKG_MAX_NESTED_APKS:
@@ -2813,6 +3038,11 @@ def _package_dex_blobs(data, filename=""):
     if meta["splits"]:
         meta["warnings"].append(
             "Pacote dividido (splits) detectado: li o base e os splits.")
+    return dexes, texts, meta
+
+def _package_dex_blobs(data, filename=""):
+    """Compatibilidade: ([(nome, bytes DEX)], diagnóstico)."""
+    dexes, _texts, meta = _package_blobs(data, filename)
     return dexes, meta
 
 def _dex_blobs_from_package(data, depth=0):
@@ -2820,16 +3050,72 @@ def _dex_blobs_from_package(data, depth=0):
     dexes, _meta = _package_dex_blobs(data)
     yield from dexes
 
-def _ranked_candidates(scores, limit=10):
+def _ranked_candidates(scores, limit=16):
     return [k for k, _v in sorted(scores.items(),
                                   key=lambda kv: (-kv[1], kv[0]))[:limit]]
+
+_PRINTABLE_RE = re.compile(rb"[\x20-\x7e]{6,200}")
+_UTF16_RE = re.compile(rb"(?:[\x20-\x7e]\x00){6,200}")
+
+def _blob_strings(blob, cap=60000):
+    """Strings imprimíveis (ASCII e UTF-16LE) de um .so/asset, só leitura."""
+    out = []
+    for match in _PRINTABLE_RE.finditer(blob):
+        try:
+            out.append(match.group(0).decode("ascii"))
+        except Exception:
+            pass
+        if len(out) >= cap:
+            return out
+    for match in _UTF16_RE.finditer(blob):
+        try:
+            out.append(match.group(0).decode("utf-16-le"))
+        except Exception:
+            pass
+        if len(out) >= cap:
+            break
+    return out
+
+def _score_text_blob(strings, kind, add, login_scores, socket_scores):
+    """Pontua candidatas perto de marcadores da nuvem/app/socket.
+
+    Janela de strings vizinhas: constante com cara de segredo a poucos
+    itens de "login"/gdxp/nome do app/comando do socket ganha pontos;
+    formato de assinatura e prefixo EKDB_ valem onde quer que estejam."""
+    lowered = [t.lower() for t in strings]
+    marker_at = []
+    for i, low in enumerate(lowered):
+        if low.strip() in _DOORBELL_APP_NAMES or "login" in low \
+                or any(m in low for m in _DOORBELL_CLOUD_MARKERS) \
+                or any(m in low for m in _DOORBELL_SOCKET_MARKERS) \
+                or "eken" in low or "kement" in low:
+            marker_at.append(i)
+    near = set()
+    for i in marker_at:
+        for j in range(max(0, i - 8), min(len(strings), i + 9)):
+            near.add(j)
+    base = 10 if kind == "native" else 8
+    for i, text in enumerate(strings):
+        for token in re.split(r"[^A-Za-z0-9&^%$#@!*+=~?|_\-]+", text):
+            if not token:
+                continue
+            m = re.fullmatch(r"EKDB_\S{8,48}", token)
+            if m:
+                add(login_scores, token, 22)
+            if i in near:
+                add(socket_scores, token, base)
+                add(login_scores, token, base - 3)
+        m = re.search(r"%s(?:/%s){1,2}/?(\S{6,48})", text)
+        if m:
+            add(login_scores, m.group(1).strip("\"' ,;"), 20)
+
 
 def extract_doorbell_keys_detailed(package_bytes, filename=""):
     """Extração completa com diagnóstico (sem as chaves no diagnóstico).
 
     Devolve dict com login_candidates/socket_candidates (listas ordenadas
     por pontuação, só para guardar cifrado), variant e diagnostics."""
-    dexes, meta = _package_dex_blobs(package_bytes, filename)
+    dexes, texts, meta = _package_blobs(package_bytes, filename)
     login_scores = {}
     socket_scores = {}
     app_names_found = set()
@@ -2872,19 +3158,28 @@ def extract_doorbell_keys_detailed(package_bytes, filename=""):
                 add(login_scores, text, 6)
         for group in dex.static_string_groups():
             has_app, has_cloud, has_socket = _group_markers(group)
-            if not (has_app or has_cloud):
+            has_login = any("login" in str(t).lower() for t in group)
+            if not (has_app or has_cloud or has_socket or has_login):
                 continue
+            exact_livehome = "LiveHome" in group
             for text in group:
+                if exact_livehome and not text.startswith("EKDB_") \
+                        and sum(c in _SECRET_CHARS for c in text) >= 2:
+                    # Regra clássica da família: constante static final na
+                    # mesma classe que o nome exato do app.
+                    add(socket_scores, text, 30)
                 if has_app or has_cloud:
                     add(socket_scores, text, 14 if has_app else 10)
                     add(login_scores, text, 7 if has_cloud else 5)
                 if has_socket:
+                    add(socket_scores, text, 10)
+                if has_login:
+                    add(login_scores, text, 8)
                     add(socket_scores, text, 6)
         # Método que carrega "login"/comandos junto de uma constante:
-        # só varre métodos se ainda falta candidata forte (custa mais).
-        strong_socket = any(v >= 16 for v in socket_scores.values())
-        strong_login = any(v >= 24 for v in login_scores.values())
-        if not (strong_socket and strong_login):
+        # varre sempre (a candidata certa pode estar só aqui, mesmo com
+        # outras fortes); teto de métodos protege o Umbrel.
+        if True:
             scanned = 0
             for group in dex.method_string_groups():
                 scanned += 1
@@ -2903,6 +3198,17 @@ def extract_doorbell_keys_detailed(package_bytes, filename=""):
                         add(login_scores, text, 6)
                     if has_socket:
                         add(socket_scores, text, 8)
+    for _name, kind, blob in texts:
+        strings = _blob_strings(blob)
+        if not meta["variant"]:
+            meta["variant"] = _variant_from_texts(strings)
+        for text in strings:
+            low = text.strip().lower()
+            if low in _DOORBELL_APP_NAMES:
+                app_names_found.add(text.strip())
+            if any(m in low for m in _DOORBELL_CLOUD_MARKERS):
+                cloud_marker_found = True
+        _score_text_blob(strings, kind, add, login_scores, socket_scores)
     login_candidates = _ranked_candidates(login_scores)
     socket_candidates = _ranked_candidates(socket_scores)
     # A mesma constante pode pontuar nos dois papéis; se ela é a melhor
@@ -2949,6 +3255,10 @@ def doorbell_package_message(result):
              % (diag["format"], diag["dex_count"])]
     if diag["nested_apks"]:
         parts.append("%d APK(s) dentro do pacote" % diag["nested_apks"])
+    if diag.get("native_files") or diag.get("asset_files"):
+        parts.append("%d biblioteca(s) nativa(s) e %d recurso(s) também "
+                     "lidos" % (diag.get("native_files") or 0,
+                                diag.get("asset_files") or 0))
     parts.append("variante %s" % variant_pt)
     parts.append("chave de login: %s" % (
         "encontrada (confiança %s, %d candidata(s) guardadas para tentar "
@@ -3003,13 +3313,30 @@ def doorbell_variant(secrets_map=None):
     variant = str((secrets_map or {}).get("app_variant") or "").strip()
     return variant if variant in DOORBELL_VARIANTS else DOORBELL_DEFAULT_VARIANT
 
-def _doorbell_headers(app_udid, variant=None):
-    info = DOORBELL_VARIANTS.get(variant or DOORBELL_DEFAULT_VARIANT,
-                                 DOORBELL_VARIANTS[DOORBELL_DEFAULT_VARIANT])
+def doorbell_identities(secrets_map=None):
+    """Identidades ordenadas: a salva/variante primeiro, depois as outras."""
+    secrets_map = secrets_map or {}
+    saved = str(secrets_map.get("app_identity") or "").strip()
+    variant = doorbell_variant(secrets_map)
+    ordered = sorted(
+        DOORBELL_IDENTITIES,
+        key=lambda ident: (0 if ident["app_name"] == saved else
+                           1 if ident["variant"] == variant else 2))
+    # sorted é estável: dentro do mesmo grupo mantém a ordem declarada.
+    return [dict(ident) for ident in ordered]
+
+def _doorbell_headers(app_udid, variant=None, identity=None):
+    if identity:
+        app_name = identity["app_name"]
+        app_version = identity["app_version"]
+    else:
+        info = DOORBELL_VARIANTS.get(variant or DOORBELL_DEFAULT_VARIANT,
+                                     DOORBELL_VARIANTS[DOORBELL_DEFAULT_VARIANT])
+        app_name, app_version = info["app_name"], info["app_version"]
     return {
-        "AppName": info["app_name"],
+        "AppName": app_name,
         "AppLang": "en",
-        "AppVersion": info["app_version"],
+        "AppVersion": app_version,
         "AppID": app_udid,
         "OS": "2",
         "User-Agent": "okhttp/4.9.0",
@@ -3023,7 +3350,7 @@ def doorbell_login_candidates(secrets_map):
         candidates.insert(0, single)
     return candidates
 
-def _promote_login_candidate(candidate, variant, secrets_map):
+def _promote_login_candidate(candidate, variant, secrets_map, identity=None):
     candidates = doorbell_login_candidates(secrets_map)
     if candidates and candidates[0] != candidate:
         candidates = [candidate] + [c for c in candidates if c != candidate]
@@ -3032,6 +3359,8 @@ def _promote_login_candidate(candidate, variant, secrets_map):
         doorbell_save_secret("login_key", candidate)
     if variant and (secrets_map.get("app_variant") or "") != variant:
         doorbell_save_secret("app_variant", variant)
+    if identity and (secrets_map.get("app_identity") or "") != identity:
+        doorbell_save_secret("app_identity", identity)
 
 def _doorbell_json(method, url, headers=None, data=None, timeout=15):
     status, body = doorbell_http_request(method, url, headers, data, timeout)
@@ -3041,8 +3370,103 @@ def _doorbell_json(method, url, headers=None, data=None, timeout=15):
         payload = {}
     return status, payload if isinstance(payload, dict) else {}
 
+def _walk_payload(node, depth=0):
+    """Todos os dicts aninhados da resposta (parse tolerante a variantes)."""
+    if depth > 6:
+        return
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from _walk_payload(value, depth + 1)
+    elif isinstance(node, list):
+        for item in node[:50]:
+            yield from _walk_payload(item, depth + 1)
+
+def _payload_code(payload):
+    for node in _walk_payload(payload):
+        for key in ("resultCode", "result_code", "err_no", "error_code",
+                    "code", "status"):
+            if key in node and _diag_safe_code(node.get(key)):
+                return _diag_safe_code(node.get(key))
+    return ""
+
 def _result_ok(payload):
-    return str(payload.get("resultCode", "")).strip() in ("0", "0.0")
+    code = _payload_code(payload)
+    return code in ("0", "0.0")
+
+def _payload_session(payload):
+    for node in _walk_payload(payload):
+        for key in ("session_id", "sessionId", "session", "sid",
+                    "access_token", "token"):
+            value = node.get(key)
+            if isinstance(value, str) and len(value.strip()) >= 8:
+                return value.strip()
+    return ""
+
+def _parse_server_entry(entry):
+    """(host, porta) de um item de servidor em formatos variados, ou None."""
+    if isinstance(entry, str):
+        text = entry.strip()
+        m = re.match(r"^(?:tcp://)?\[?([A-Za-z0-9.\-]+)\]?:(\d{2,5})$", text)
+        if m:
+            return m.group(1), int(m.group(2))
+        return None
+    if not isinstance(entry, dict):
+        return None
+    host = ""
+    for key in ("ip", "host", "hostname", "address", "server_ip",
+                "server_host", "domain", "url"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            host = value.strip()
+            break
+    port = 0
+    for key in ("port", "server_port", "tcp_port", "cmd_port"):
+        try:
+            port = int(entry.get(key) or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if port:
+            break
+    if host and not port:
+        parsed = _parse_server_entry(host)
+        if parsed:
+            return parsed
+    host = re.sub(r"^tcp://", "", host).split("/")[0].strip("[]")
+    if host and 0 < port < 65536:
+        return host, port
+    return None
+
+def _payload_servers(payload):
+    """Servidores do canal de avisos em qualquer estrutura conhecida."""
+    servers = []
+    server_keys = ("cmd_servers", "cmdServers", "socket_servers",
+                   "tcp_servers", "server_list", "servers", "cmd_server",
+                   "socket_server", "server")
+    for node in _walk_payload(payload):
+        for key in server_keys:
+            value = node.get(key)
+            items = value if isinstance(value, list) else [value]
+            for item in items:
+                parsed = _parse_server_entry(item)
+                if parsed and parsed not in servers:
+                    servers.append(parsed)
+        parsed = _parse_server_entry(node)
+        if parsed and parsed not in servers and any(
+                k in node for k in ("ip", "host", "hostname", "server_ip")):
+            servers.append(parsed)
+    return servers[:4]
+
+def _payload_devices(payload):
+    for node in _walk_payload(payload):
+        for key in ("devices", "device_list", "dev_list", "items"):
+            value = node.get(key)
+            if isinstance(value, list) and value and all(
+                    isinstance(d, dict) for d in value):
+                if any(d.get("udid") or d.get("device_udid")
+                       for d in value):
+                    return value
+    return []
 
 def doorbell_missing_parts(secrets_map):
     missing = []
@@ -3055,34 +3479,55 @@ def doorbell_missing_parts(secrets_map):
         missing.append("a chave de assinatura do login (passo 3)")
     if not secrets_map.get("socket_key") \
             and not secrets_map.get("socket_candidates"):
-        missing.append("a chave do socket (passo 3)")
+        missing.append("a chave do canal de avisos/socket (passo 3)")
     return missing
 
 def doorbell_configured(secrets_map=None):
     secrets_map = secrets_map if secrets_map is not None else doorbell_secrets()
     return not doorbell_missing_parts(secrets_map)
 
-def doorbell_rest_login(secrets_map=None):
-    """Login REST + check_session. Tenta as candidatas da chave de login
-    em ordem (e, se a nuvem recusar todas, a outra identidade de app uma
-    vez), promovendo a combinação que funcionar. Devolve (session_id, ip,
-    porta, payload do check_session). Erros em português nomeando
-    conta/senha/chaves, sem expor chave nenhuma."""
+def doorbell_rest_login_detailed(secrets_map=None, diag=None):
+    """Login REST + check_session com diagnóstico por etapa.
+
+    Tenta combinações limitadas identidade x candidata de login (a
+    identidade preferida com todas as candidatas; as outras com as
+    primeiras), promovendo a combinação que funcionar. Devolve dict com
+    session_id, servers [(host, porta)], check, identity e índices.
+    Erros separam claramente: REST recusado x sem resposta x check sem
+    servidor. Nenhum segredo no diagnóstico."""
     secrets_map = secrets_map if secrets_map is not None else doorbell_secrets()
+    diag = diag if diag is not None else doorbell_new_diagnostic()
     missing = doorbell_missing_parts(secrets_map)
     if missing:
+        diag["stage"] = "config"
+        _diag_attempt(diag, "config", "falta configurar",
+                      detail=", ".join(missing))
         raise DoorbellError(
             "Falta configurar: " + ", ".join(missing) + ". Siga os passos "
             "da aba Campainha aqui no painel.")
     email = secrets_map["email"].strip()
     app_udid = doorbell_app_udid(secrets_map)
-    variant = doorbell_variant(secrets_map)
-    other = "doorbell" if variant == "kement" else "kement"
+    candidates = doorbell_login_candidates(secrets_map)
+    # A chave do socket também entra no fim da fila do login (papéis podem
+    # ter sido trocados na extração), sem duplicar.
+    for extra in doorbell_socket_candidates(secrets_map):
+        if extra not in candidates:
+            candidates.append(extra)
+    identities = doorbell_identities(secrets_map)
     session_id = ""
-    used_candidate = ""
-    used_variant = variant
-    for try_variant in (variant, other):
-        for candidate in doorbell_login_candidates(secrets_map):
+    used = None
+    attempts = 0
+    network_errors = 0
+    last_code = ""
+    for ident_index, identity in enumerate(identities):
+        pool = candidates if ident_index == 0 else candidates[:4]
+        for cand_index, candidate in enumerate(pool):
+            if attempts >= DOORBELL_MAX_REST_ATTEMPTS:
+                break
+            if attempts and DOORBELL_ATTEMPT_PAUSE:
+                time.sleep(DOORBELL_ATTEMPT_PAUSE)
+            attempts += 1
+            started = time.time()
             sign_source = "%s/%s%s" % (email, secrets_map["password"],
                                        candidate)
             form = urllib.parse.urlencode({
@@ -3092,53 +3537,127 @@ def doorbell_rest_login(secrets_map=None):
                 "sign": hashlib.md5(sign_source.encode("utf-8")).hexdigest(),
                 "appSn": app_udid,
             }).encode("utf-8")
-            headers = dict(_doorbell_headers(app_udid, try_variant),
+            headers = dict(_doorbell_headers(app_udid, identity=identity),
                            **{"Content-Type":
                               "application/x-www-form-urlencoded"})
             try:
-                _status, payload = _doorbell_json(
+                status, payload = _doorbell_json(
                     "POST", DOORBELL_API_BASE + "app_group/login",
-                    headers, form)
+                    headers, form, timeout=DOORBELL_REST_TIMEOUT)
             except Exception:
-                raise DoorbellError(
-                    "Não consegui falar com a nuvem LiveHome agora. "
-                    "Confira a internet do Umbrel e tente de novo.")
-            session_id = str((payload.get("content") or {}).get(
-                "session_id") or "")
-            if _result_ok(payload) and session_id:
-                used_candidate = candidate
-                used_variant = try_variant
+                network_errors += 1
+                _diag_attempt(diag, "rest", "sem resposta da nuvem",
+                              identity=identity["app_name"],
+                              candidate_index=cand_index,
+                              elapsed_ms=(time.time() - started) * 1000)
+                if network_errors >= 3 and not last_code:
+                    break
+                continue
+            code = _payload_code(payload)
+            last_code = code or last_code
+            found_session = _payload_session(payload)
+            elapsed = (time.time() - started) * 1000
+            if found_session and code in ("", "0", "0.0"):
+                session_id = found_session
+                used = (identity, cand_index, candidate, payload)
+                _diag_attempt(diag, "rest", "login aceito",
+                              identity=identity["app_name"],
+                              candidate_index=cand_index, code=code,
+                              elapsed_ms=elapsed)
                 break
-            session_id = ""
-        if session_id:
+            _diag_attempt(diag, "rest", "login recusado",
+                          identity=identity["app_name"],
+                          candidate_index=cand_index, code=code,
+                          elapsed_ms=elapsed,
+                          detail="HTTP %s" % status if status != 200 else "")
+        if session_id or attempts >= DOORBELL_MAX_REST_ATTEMPTS:
             break
     if not session_id:
+        diag["stage"] = "rest"
+        if network_errors and network_errors == attempts:
+            raise DoorbellError(
+                "Não consegui falar com a nuvem LiveHome no login da "
+                "conta secundária (sem resposta em %d tentativa(s)). "
+                "Confira a internet do Umbrel e toque em Testar conexão "
+                "no passo 5." % attempts)
         raise DoorbellError(
-            "A nuvem LiveHome recusou o login da conta secundária %s. "
-            "Confira o e-mail e a senha DA CONTA SECUNDÁRIA (a nova, não a "
-            "do proprietário) e se as chaves vieram do pacote oficial "
-            "atual do LiveHome/Kement (passo 3; a sua variante é a "
-            "Kement, com.eken.kement)." % mask_email(email))
-    _promote_login_candidate(used_candidate, used_variant, secrets_map)
-    url = "%scheck_session/%s/%s" % (
-        DOORBELL_API_BASE, urllib.parse.quote(session_id, safe=""),
-        urllib.parse.quote(app_udid, safe=""))
-    try:
-        _status, check = _doorbell_json(
-            "GET", url, _doorbell_headers(app_udid, used_variant))
-    except Exception:
+            "A nuvem LiveHome recusou o LOGIN da conta secundária %s "
+            "(etapa REST, antes do canal de avisos%s). Confira o e-mail "
+            "e a senha DA CONTA SECUNDÁRIA (a nova, não a do "
+            "proprietário). Se estiverem certos, reenvie o pacote "
+            "oficial Kement no passo 3 — a v1.5.2 lê também as "
+            "bibliotecas nativas dele — e toque em Testar conexão."
+            % (mask_email(email),
+               ", código %s" % last_code if last_code else ""))
+    identity, cand_index, candidate, login_payload = used
+    _promote_login_candidate(candidate, identity["variant"], secrets_map,
+                             identity["app_name"])
+    servers = _payload_servers(login_payload)
+    check = {}
+    if servers:
+        _diag_attempt(diag, "check", "servidor veio na resposta do login",
+                      identity=identity["app_name"],
+                      server_index=0, host=servers[0][0],
+                      port=servers[0][1])
+    # check_session: caminho conhecido e variantes plausíveis, em ordem,
+    # só até achar servidor. Cada tentativa fica no diagnóstico.
+    check_paths = [
+        "check_session/%s/%s" % (urllib.parse.quote(session_id, safe=""),
+                                 urllib.parse.quote(app_udid, safe="")),
+        "app_group/check_session/%s/%s" % (
+            urllib.parse.quote(session_id, safe=""),
+            urllib.parse.quote(app_udid, safe="")),
+    ]
+    for path_index, path in enumerate(check_paths):
+        if servers and path_index:
+            break
+        started = time.time()
+        try:
+            status, payload = _doorbell_json(
+                "GET", DOORBELL_API_BASE + path,
+                _doorbell_headers(app_udid, identity=identity),
+                timeout=DOORBELL_REST_TIMEOUT)
+        except Exception:
+            _diag_attempt(diag, "check", "sem resposta da nuvem",
+                          identity=identity["app_name"],
+                          elapsed_ms=(time.time() - started) * 1000,
+                          detail="caminho %d" % (path_index + 1))
+            continue
+        check = payload
+        found = _payload_servers(payload)
+        for server in found:
+            if server not in servers:
+                servers.append(server)
+        _diag_attempt(
+            diag, "check",
+            "servidor de avisos indicado" if found else
+            "resposta sem servidor de avisos",
+            identity=identity["app_name"], code=_payload_code(payload),
+            host=found[0][0] if found else "",
+            port=found[0][1] if found else 0,
+            elapsed_ms=(time.time() - started) * 1000,
+            detail="caminho %d" % (path_index + 1))
+        if found:
+            break
+    if not servers:
+        diag["stage"] = "check"
         raise DoorbellError(
-            "Entrei na conta secundária, mas a nuvem não respondeu ao "
-            "preparar a conexão. Tente de novo em instantes.")
-    servers = (check.get("content") or {}).get("cmd_servers") or []
-    if not _result_ok(check) or not servers:
-        raise DoorbellError(
-            "Entrei na conta secundária %s, mas a nuvem não indicou o "
-            "servidor de avisos. Tente de novo; se repetir, confira se a "
-            "campainha já foi compartilhada com essa conta."
-            % mask_email(email))
-    server = servers[0] if isinstance(servers[0], dict) else {}
-    return session_id, str(server.get("ip") or ""), int(server.get("port") or 0), check
+            "O login da conta secundária %s FUNCIONOU, mas a nuvem não "
+            "indicou o servidor do canal de avisos (check_session). "
+            "Toque em Testar conexão no passo 5; se repetir, confira se "
+            "a campainha já foi compartilhada com essa conta e me mande "
+            "um print do diagnóstico." % mask_email(email))
+    return {"session_id": session_id, "servers": servers[:4],
+            "check": check, "identity": identity,
+            "login_candidate_index": cand_index,
+            "devices_hint": _payload_devices(check)
+            or _payload_devices(login_payload)}
+
+def doorbell_rest_login(secrets_map=None, diag=None):
+    """Compatibilidade: (session_id, host, porta, payload do check)."""
+    result = doorbell_rest_login_detailed(secrets_map, diag)
+    host, port = result["servers"][0]
+    return result["session_id"], host, port, result["check"]
 
 def doorbell_socket_candidates(secrets_map):
     candidates = [str(c) for c in (secrets_map.get("socket_candidates") or [])
@@ -3154,11 +3673,19 @@ def _open_doorbell_socket(host, port, timeout=15):
     return socket.create_connection((host, port), timeout=timeout)
 
 class _LineSocket:
-    """Socket TCP com mensagens JSON, uma por linha (leitura com buffer)."""
+    """Socket TCP com mensagens JSON em fluxo.
+
+    A nuvem pode responder sem quebra de linha final, com separadores
+    \n\r\0 entre objetos, vários objetos num chunk só ou um objeto
+    partido entre chunks. Por isso a leitura é um decodificador JSON
+    incremental sobre o buffer, não "uma linha por mensagem". O envio
+    continua JSON compacto + \n."""
 
     def __init__(self, sock):
         self.sock = sock
-        self.buffer = b""
+        self.buffer = ""
+        self.pending = []
+        self.decoder = json.JSONDecoder()
         self.send_lock = threading.Lock()
 
     def send_json(self, obj):
@@ -3166,31 +3693,42 @@ class _LineSocket:
         with self.send_lock:
             self.sock.sendall(line)
 
+    def _drain_buffer(self):
+        """Extrai todos os objetos JSON completos já no buffer."""
+        while True:
+            text = self.buffer.lstrip("\n\r\0 \t")
+            if not text:
+                self.buffer = ""
+                return
+            try:
+                obj, end = self.decoder.raw_decode(text)
+            except ValueError:
+                self.buffer = text
+                return
+            self.buffer = text[end:]
+            if isinstance(obj, dict):
+                self.pending.append(obj)
+
     def read_json(self, timeout=None):
-        """Próxima mensagem, ou None se o timeout estourar sem linha cheia.
-        Levanta ConnectionError se a nuvem fechar a conexão."""
+        """Próxima mensagem, ou None se o timeout estourar sem objeto
+        completo. Levanta ConnectionError se a nuvem fechar a conexão."""
         if timeout is not None:
             try:
                 self.sock.settimeout(timeout)
             except Exception:
                 pass
-        while b"\n" not in self.buffer:
+        while not self.pending:
+            self._drain_buffer()
+            if self.pending:
+                break
             try:
                 chunk = self.sock.recv(65536)
             except (socket.timeout, TimeoutError):
                 return None
             if not chunk:
                 raise ConnectionError("a nuvem fechou a conexão")
-            self.buffer += chunk
-        line, self.buffer = self.buffer.split(b"\n", 1)
-        line = line.strip()
-        if not line:
-            return {}
-        try:
-            obj = json.loads(line.decode("utf-8", "replace"))
-        except Exception:
-            return {}
-        return obj if isinstance(obj, dict) else {}
+            self.buffer += chunk.decode("utf-8", "replace")
+        return self.pending.pop(0)
 
     def close(self):
         try:
@@ -3198,66 +3736,229 @@ class _LineSocket:
         except Exception:
             pass
 
-def _socket_login_once(host, port, secrets_map, session_hint=""):
-    """Abre o socket e tenta as chaves candidatas EM ORDEM (uma conexão por
-    candidata). Devolve (_LineSocket, devices, chave_que_funcionou)."""
+def _socket_login_once(host, port, secrets_map, session_hint="",
+                       servers=None, identity=None, diag=None):
+    """Login no canal de avisos tentando combinações limitadas.
+
+    Ordem: servidor preferido x identidade preferida x candidatas do
+    socket; depois outras identidades com as primeiras candidatas;
+    depois os outros servidores; por fim as candidatas de login como
+    chave do socket (papéis trocados na extração) e payload com
+    session_id. Teto total de tentativas, pausa entre elas, para no
+    primeiro sucesso e promove candidata+identidade. Cada tentativa vai
+    para o diagnóstico (índices, resultado, código/comando, tempo) sem
+    nenhum segredo. Devolve (_LineSocket, devices, chave_que_funcionou)."""
     email = secrets_map["email"].strip()
     app_udid = doorbell_app_udid(secrets_map)
-    candidates = doorbell_socket_candidates(secrets_map)
-    if not candidates:
+    diag = diag if diag is not None else doorbell_new_diagnostic()
+    socket_candidates = doorbell_socket_candidates(secrets_map)
+    if not socket_candidates:
         raise DoorbellError(
-            "Falta a chave do socket (passo 3 da aba Campainha): envie o "
-            "pacote oficial do LiveHome ou cole a chave.")
-    last_error = None
-    for candidate in candidates:
+            "Falta a chave do canal de avisos/socket (passo 3 da aba "
+            "Campainha): envie o pacote oficial do LiveHome/Kement ou "
+            "cole a chave.")
+    cross_candidates = [c for c in doorbell_login_candidates(secrets_map)
+                        if c not in socket_candidates]
+    server_list = list(servers or [(host, port)])
+    if (host, port) not in server_list:
+        server_list.insert(0, (host, port))
+    identities = doorbell_identities(secrets_map)
+    if identity and all(i["app_name"] != identity["app_name"]
+                        for i in identities):
+        identities.append(identity)
+    # No canal de avisos o nome reconhecido é "LiveHome" (é o nome
+    # visível do app nas duas variantes); ele vai primeiro mesmo se o
+    # login REST entrou com outra identidade.
+    identities.sort(key=lambda i: 0 if i["app_name"] == "LiveHome" else 1)
+    # Plano de tentativas: (servidor_idx, identidade, candidata_idx,
+    # candidata, com_session_id)
+    plan = []
+    seen = set()
+
+    def add_plan(server_idx, ident, cand_idx, candidate, with_session=False):
+        key = (server_idx, ident["app_name"], candidate, with_session)
+        if key not in seen:
+            seen.add(key)
+            plan.append((server_idx, ident, cand_idx, candidate,
+                         with_session))
+
+    for cand_idx, candidate in enumerate(socket_candidates):
+        add_plan(0, identities[0], cand_idx, candidate)
+    for ident in identities[1:]:
+        for cand_idx, candidate in enumerate(socket_candidates[:4]):
+            add_plan(0, ident, cand_idx, candidate)
+    for server_idx in range(1, len(server_list)):
+        for cand_idx, candidate in enumerate(socket_candidates[:4]):
+            add_plan(server_idx, identities[0], cand_idx, candidate)
+    for cand_idx, candidate in enumerate(cross_candidates[:6]):
+        add_plan(0, identities[0],
+                 len(socket_candidates) + cand_idx, candidate)
+    if session_hint:
+        for cand_idx, candidate in enumerate(socket_candidates[:3]):
+            add_plan(0, identities[0], cand_idx, candidate,
+                     with_session=True)
+    plan = plan[:DOORBELL_MAX_SOCKET_ATTEMPTS]
+    last_kind = ""
+    attempts = 0
+    dead_servers = set()
+    for server_idx, ident, cand_idx, candidate, with_session in plan:
+        if server_idx in dead_servers:
+            continue
+        srv_host, srv_port = server_list[server_idx]
+        if attempts and DOORBELL_ATTEMPT_PAUSE:
+            time.sleep(DOORBELL_ATTEMPT_PAUSE)
+        attempts += 1
+        started = time.time()
         line_sock = None
         try:
-            line_sock = _LineSocket(_open_doorbell_socket(host, port))
+            line_sock = _LineSocket(_open_doorbell_socket(
+                srv_host, srv_port,
+                timeout=DOORBELL_SOCKET_CONNECT_TIMEOUT))
+        except (socket.timeout, TimeoutError):
+            last_kind = "timeout"
+            dead_servers.add(server_idx)
+            _diag_attempt(diag, "socket", "servidor não respondeu "
+                          "(timeout ao abrir)", identity=ident["app_name"],
+                          candidate_index=cand_idx,
+                          server_index=server_idx, host=srv_host,
+                          port=srv_port,
+                          elapsed_ms=(time.time() - started) * 1000)
+            continue
+        except ConnectionRefusedError:
+            last_kind = "refused"
+            dead_servers.add(server_idx)
+            _diag_attempt(diag, "socket", "conexão recusada pelo servidor",
+                          identity=ident["app_name"],
+                          candidate_index=cand_idx,
+                          server_index=server_idx, host=srv_host,
+                          port=srv_port,
+                          elapsed_ms=(time.time() - started) * 1000)
+            continue
+        except Exception:
+            last_kind = "open-error"
+            _diag_attempt(diag, "socket", "não consegui abrir a conexão",
+                          identity=ident["app_name"],
+                          candidate_index=cand_idx,
+                          server_index=server_idx, host=srv_host,
+                          port=srv_port,
+                          elapsed_ms=(time.time() - started) * 1000)
+            continue
+        try:
             token = "0" + hashlib.md5(
                 (candidate + app_udid + "login").encode("utf-8")).hexdigest()
-            line_sock.send_json({
+            payload = {
                 "cmd": "login", "udid": app_udid, "username": email,
                 "pushToken": "pushToken", "lang": "en",
-                "AppName": DOORBELL_VARIANTS[doorbell_variant(secrets_map)]["app_name"], "k": token})
-            deadline = time.time() + 20
+                "AppName": ident["app_name"], "k": token}
+            if with_session:
+                payload["session_id"] = session_hint
+            line_sock.send_json(payload)
+            deadline = time.time() + DOORBELL_SOCKET_RESPONSE_TIMEOUT
+            unexpected = []
             while time.time() < deadline:
-                message = line_sock.read_json(timeout=5)
+                remaining = max(0.1, deadline - time.time())
+                message = line_sock.read_json(timeout=min(2, remaining))
                 if message is None:
                     continue
-                if message.get("cmd") == "kickout-app":
+                cmd = _diag_safe_cmd(message.get("cmd"))
+                if cmd == "kickout-app":
+                    _diag_attempt(diag, "socket",
+                                  "sessão derrubada (kickout)",
+                                  identity=ident["app_name"],
+                                  candidate_index=cand_idx,
+                                  server_index=server_idx, host=srv_host,
+                                  port=srv_port, cmd=cmd,
+                                  elapsed_ms=(time.time() - started) * 1000)
                     raise DoorbellKickout(
                         "A nuvem derrubou esta sessão: alguém entrou na "
                         "conta secundária em outro lugar (celular/app). "
                         "Use a conta secundária SÓ aqui no Umbrel e a do "
                         "proprietário no seu celular.")
-                if message.get("cmd") != "login":
+                if cmd != "login":
+                    if cmd and cmd not in unexpected:
+                        unexpected.append(cmd)
                     continue
-                if str(message.get("err_no", "")).strip() in ("0", "0.0"):
-                    devices = message.get("devices") or []
+                code = _diag_safe_code(message.get("err_no",
+                                                   message.get("code")))
+                if code in ("0", "0.0", ""):
+                    devices = message.get("devices") or \
+                        _payload_devices(message)
+                    _diag_attempt(diag, "socket", "canal de avisos aceito",
+                                  identity=ident["app_name"],
+                                  candidate_index=cand_idx,
+                                  server_index=server_idx, host=srv_host,
+                                  port=srv_port, code=code, cmd=cmd,
+                                  elapsed_ms=(time.time() - started) * 1000,
+                                  detail="%d aparelho(s) na conta"
+                                  % len(devices))
+                    _promote_socket_candidate(candidate, secrets_map)
+                    if (secrets_map.get("app_identity") or "") != \
+                            ident["app_name"]:
+                        doorbell_save_secret("app_identity",
+                                             ident["app_name"])
+                    if (secrets_map.get("app_variant") or "") != \
+                            ident["variant"]:
+                        doorbell_save_secret("app_variant",
+                                             ident["variant"])
                     return line_sock, devices, candidate
-                last_error = DoorbellError(
-                    "A nuvem recusou a chave do socket. Se você colou as "
-                    "chaves à mão, confira se não trocou as duas; se "
-                    "enviou o pacote, tente o pacote oficial mais recente "
-                    "do LiveHome (passo 3).")
+                last_kind = "rejected"
+                _diag_attempt(diag, "socket", "login do canal recusado",
+                              identity=ident["app_name"],
+                              candidate_index=cand_idx,
+                              server_index=server_idx, host=srv_host,
+                              port=srv_port, code=code, cmd=cmd,
+                              elapsed_ms=(time.time() - started) * 1000)
                 break
             else:
-                last_error = DoorbellError(
-                    "A nuvem não respondeu ao login do canal de avisos. "
-                    "Tente de novo em instantes.")
+                last_kind = "timeout"
+                _diag_attempt(
+                    diag, "socket",
+                    "sem resposta ao login do canal (timeout)",
+                    identity=ident["app_name"], candidate_index=cand_idx,
+                    server_index=server_idx, host=srv_host, port=srv_port,
+                    cmd=unexpected[0] if unexpected else "",
+                    elapsed_ms=(time.time() - started) * 1000,
+                    detail=("resposta inesperada: "
+                            + ", ".join(unexpected[:3]))
+                    if unexpected else "")
         except DoorbellKickout:
             if line_sock:
                 line_sock.close()
             raise
-        except DoorbellError:
-            raise
+        except ConnectionError:
+            last_kind = "closed"
+            _diag_attempt(diag, "socket", "a nuvem fechou a conexão",
+                          identity=ident["app_name"],
+                          candidate_index=cand_idx,
+                          server_index=server_idx, host=srv_host,
+                          port=srv_port,
+                          elapsed_ms=(time.time() - started) * 1000)
         except Exception:
-            last_error = DoorbellError(
-                "Não consegui abrir o canal de avisos da nuvem LiveHome. "
-                "Confira a internet do Umbrel e tente de novo.")
+            last_kind = "error"
+            _diag_attempt(diag, "socket", "falha ao falar com o servidor",
+                          identity=ident["app_name"],
+                          candidate_index=cand_idx,
+                          server_index=server_idx, host=srv_host,
+                          port=srv_port,
+                          elapsed_ms=(time.time() - started) * 1000)
         if line_sock:
             line_sock.close()
-    raise last_error or DoorbellError("Não consegui conectar na campainha.")
+    diag["stage"] = "socket"
+    if last_kind == "rejected":
+        raise DoorbellError(
+            "O login da conta secundária funcionou, mas a nuvem RECUSOU "
+            "a chave do canal de avisos/socket em todas as candidatas. "
+            "Reenvie o pacote oficial Kement no passo 3 (a v1.5.2 lê "
+            "também as bibliotecas nativas) e toque em Testar conexão "
+            "no passo 5. Diagnóstico detalhado logo abaixo do estado.")
+    raise DoorbellError(
+        "O login da conta secundária funcionou, mas o canal de avisos "
+        "(socket) não respondeu ao login em %d tentativa(s) "
+        "(identidades e candidatas tentadas em ordem). Reenvie o pacote "
+        "oficial Kement no passo 3 — a v1.5.2 extrai também das "
+        "bibliotecas nativas — e toque em Testar conexão no passo 5. "
+        "Se repetir, me mande um print do diagnóstico abaixo do estado."
+        % attempts)
 
 def _promote_socket_candidate(candidate, secrets_map):
     candidates = doorbell_socket_candidates(secrets_map)
@@ -3267,14 +3968,17 @@ def _promote_socket_candidate(candidate, secrets_map):
     if (secrets_map.get("socket_key") or "") != candidate:
         doorbell_save_secret("socket_key", candidate)
 
-def doorbell_probe_devices(secrets_map=None):
+def doorbell_probe_devices(secrets_map=None, diag=None):
     """Login curto (REST + socket) só para ver quais aparelhos a conta
     secundária já enxerga. Fecha o socket ao sair (não fica persistente)."""
     secrets_map = secrets_map if secrets_map is not None else doorbell_secrets()
-    _session, host, port, _check = doorbell_rest_login(secrets_map)
-    line_sock, devices, candidate = _socket_login_once(host, port, secrets_map)
+    diag = diag if diag is not None else doorbell_new_diagnostic("sonda")
+    result = doorbell_rest_login_detailed(secrets_map, diag)
+    host, port = result["servers"][0]
+    line_sock, devices, _candidate = _socket_login_once(
+        host, port, secrets_map, session_hint=result["session_id"],
+        servers=result["servers"], identity=result["identity"], diag=diag)
     try:
-        _promote_socket_candidate(candidate, secrets_map)
         return [d for d in devices if isinstance(d, dict)]
     finally:
         line_sock.close()
@@ -3690,21 +4394,50 @@ class DoorbellClient:
             backoff = doorbell_next_backoff(backoff)
 
     def _connect_once(self, secrets_map):
-        session_id, host, port, _check = doorbell_rest_login(secrets_map)
-        self.session_id = session_id
-        line_sock, devices, candidate = _socket_login_once(
-            host, port, secrets_map)
-        _promote_socket_candidate(candidate, secrets_map)
+        diag = doorbell_new_diagnostic("conexão automática")
+        try:
+            result = doorbell_rest_login_detailed(secrets_map, diag)
+            self.session_id = result["session_id"]
+            host, port = result["servers"][0]
+            line_sock, devices, _candidate = _socket_login_once(
+                host, port, secrets_map,
+                session_hint=result["session_id"],
+                servers=result["servers"], identity=result["identity"],
+                diag=diag)
+        except DoorbellError as exc:
+            diag["summary_pt"] = str(exc)
+            doorbell_store_diagnostic(diag)
+            raise
         self.line_sock = line_sock
         try:
             device_udid = self._adopt_device(devices, secrets_map)
             if not device_udid:
+                diag["stage"] = "device"
+                _diag_attempt(diag, "device",
+                              "login e canal OK, mas nenhum aparelho "
+                              "aparece na conta secundária")
+                diag["summary_pt"] = (
+                    "Login e canal de avisos funcionaram, mas nenhuma "
+                    "campainha aparece compartilhada com a conta "
+                    "secundária.")
+                diag["guidance_pt"] = (
+                    "Na conta proprietária do LiveHome, compartilhe a "
+                    "campainha com a conta secundária (Configurações > "
+                    "Compartilhar, de preferência por E-MAIL) e toque em "
+                    "Testar conexão no passo 5 para verificar de novo.")
+                doorbell_store_diagnostic(diag)
                 raise DoorbellError(
-                    "Entrei na conta secundária, mas nenhuma campainha "
-                    "aparece compartilhada com ela. Na conta proprietária, "
-                    "compartilhe a campainha com a conta secundária "
-                    "(Configurações > Compartilhar, por QR ou e-mail) e "
-                    "toque em Conectar de novo.")
+                    "Login e canal de avisos funcionaram, mas nenhuma "
+                    "campainha aparece compartilhada com a conta "
+                    "secundária. Na conta proprietária, compartilhe por "
+                    "E-MAIL (Configurações > Compartilhar) para a conta "
+                    "secundária — ou envie o QR no passo 4 — e toque em "
+                    "Testar conexão no passo 5.")
+            diag["ok"] = True
+            diag["stage"] = "device"
+            diag["summary_pt"] = ("Conectado: login, canal de avisos e "
+                                  "aparelho encontrados.")
+            doorbell_store_diagnostic(diag)
             app_udid = doorbell_app_udid(secrets_map)
             with self.lock:
                 self.connected = True
@@ -3864,27 +4597,97 @@ def doorbell_payload():
                                or secrets_map.get("socket_candidates")),
         "has_qr": bool(secrets_map.get("qr")),
         "qr_masked": mask_value(secrets_map.get("qr")),
+        "diagnostic": doorbell_last_diagnostic(),
         "device": DOORBELL.device_payload(),
         "settings": doorbell_settings(settings),
         "last_event": events[0] if events else None,
     }
 
 def doorbell_test_login():
+    """Só a etapa REST (login + check_session), sem abrir o socket."""
     secrets_map = doorbell_secrets()
+    diag = doorbell_new_diagnostic("testar login")
     try:
-        _session, _host, _port, check = doorbell_rest_login(secrets_map)
+        result = doorbell_rest_login_detailed(secrets_map, diag)
     except DoorbellError as exc:
-        return {"ok": False, "message_pt": str(exc), "devices_found": 0}
-    content = check.get("content") or {}
-    devices = content.get("devices") or content.get("device_list") or []
-    found = len(devices) if isinstance(devices, list) else 0
+        diag["summary_pt"] = str(exc)
+        doorbell_store_diagnostic(diag)
+        return {"ok": False, "stage": diag.get("stage") or "rest",
+                "message_pt": str(exc), "devices_found": 0,
+                "diagnostic": doorbell_last_diagnostic()}
+    host, port = result["servers"][0]
+    diag["ok"] = True
+    diag["stage"] = "check"
+    diag["summary_pt"] = (
+        "Login da conta secundária (REST) funcionou e a nuvem indicou "
+        "o servidor do canal de avisos. Isso ainda NÃO testa o canal: "
+        "toque em Testar conexão no passo 5.")
+    doorbell_store_diagnostic(diag)
     return {
-        "ok": True,
-        "message_pt": ("Login da conta secundária %s funcionou. Agora "
-                       "toque em Conectar para receber os avisos da "
-                       "campainha." % mask_email(secrets_map.get("email"))),
-        "devices_found": found,
+        "ok": True, "stage": "check",
+        "message_pt": diag["summary_pt"],
+        "devices_found": len(result.get("devices_hint") or []),
+        "server_host": _diag_safe_host(host), "server_port": port,
+        "diagnostic": doorbell_last_diagnostic(),
     }
+
+def doorbell_test_connection():
+    """Diagnóstico completo do passo 5: REST -> check -> socket ->
+    aparelho, fechando o socket ao sair. Resumo seguro em português."""
+    secrets_map = doorbell_secrets()
+    diag = doorbell_new_diagnostic("testar conexão")
+    if DOORBELL.connected:
+        diag["ok"] = True
+        diag["stage"] = "device"
+        diag["summary_pt"] = ("Já está conectado: login, canal de avisos "
+                              "e aparelho funcionando.")
+        doorbell_store_diagnostic(diag)
+        return {"ok": True, "stage": "device", "devices_found": 1,
+                "message_pt": diag["summary_pt"],
+                "diagnostic": doorbell_last_diagnostic()}
+    try:
+        devices = doorbell_probe_devices(secrets_map, diag)
+    except DoorbellKickout as exc:
+        diag["summary_pt"] = str(exc)
+        doorbell_store_diagnostic(diag)
+        return {"ok": False, "stage": "socket", "devices_found": 0,
+                "message_pt": str(exc),
+                "diagnostic": doorbell_last_diagnostic()}
+    except DoorbellError as exc:
+        diag["summary_pt"] = str(exc)
+        doorbell_store_diagnostic(diag)
+        return {"ok": False, "stage": diag.get("stage") or "rest",
+                "devices_found": 0, "message_pt": str(exc),
+                "diagnostic": doorbell_last_diagnostic()}
+    if not devices:
+        diag["stage"] = "device"
+        _diag_attempt(diag, "device",
+                      "login e canal OK, mas nenhum aparelho aparece")
+        diag["summary_pt"] = (
+            "Login e canal de avisos funcionaram, mas nenhuma campainha "
+            "aparece na conta secundária.")
+        diag["guidance_pt"] = (
+            "Compartilhe da conta proprietária por E-MAIL para a conta "
+            "secundária (Configurações > Compartilhar) — ou envie o QR "
+            "no passo 4 — e toque em Testar conexão de novo para "
+            "verificar.")
+        doorbell_store_diagnostic(diag)
+        return {"ok": False, "stage": "device", "devices_found": 0,
+                "message_pt": diag["summary_pt"] + " "
+                + diag["guidance_pt"],
+                "diagnostic": doorbell_last_diagnostic()}
+    diag["ok"] = True
+    diag["stage"] = "device"
+    _diag_attempt(diag, "device", "aparelho encontrado na conta",
+                  detail="%d aparelho(s)" % len(devices))
+    diag["summary_pt"] = (
+        "Tudo funcionando: login, canal de avisos e campainha "
+        "encontrada na conta secundária. Toque em Conectar para ficar "
+        "recebendo os avisos.")
+    doorbell_store_diagnostic(diag)
+    return {"ok": True, "stage": "device", "devices_found": len(devices),
+            "message_pt": diag["summary_pt"],
+            "diagnostic": doorbell_last_diagnostic()}
 
 def doorbell_try_accept_share():
     """Tenta aceitar o compartilhamento do QR. O endpoint exato não é
@@ -3897,10 +4700,14 @@ def doorbell_try_accept_share():
     parsed = parse_doorbell_qr(qr_code) if qr_code else {
         "kind": "texto", "fields": {}, "device_hint": ""}
     hint = parsed.get("device_hint") or ""
+    diag = doorbell_new_diagnostic("aceitar compartilhamento")
     try:
-        devices = doorbell_probe_devices(secrets_map)
+        devices = doorbell_probe_devices(secrets_map, diag)
     except DoorbellError as exc:
-        return {"attempted": True, "ok": False, "message_pt": str(exc)}
+        diag["summary_pt"] = str(exc)
+        doorbell_store_diagnostic(diag)
+        return {"attempted": True, "ok": False, "message_pt": str(exc),
+                "diagnostic": doorbell_last_diagnostic()}
     visible = [str(d.get("udid") or d.get("device_udid") or "")
                for d in devices]
     if visible and (not hint or hint in visible):
@@ -4129,7 +4936,7 @@ PWA_MANIFEST = {
 }
 
 SERVICE_WORKER_JS = r"""
-const CACHE = 'cameras-shell-v1.5.1';
+const CACHE = 'cameras-shell-v1.5.2';
 const SHELL = ['/', '/manifest.webmanifest', '/icons/icon-192.png',
                '/icons/icon-512.png', '/icons/icon-maskable-512.png'];
 self.addEventListener('install', e => {
@@ -4526,7 +5333,7 @@ class Handler(BaseHTTPRequestHandler):
                 for item in list(new_list) + list(old_list):
                     if item and item not in out:
                         out.append(item)
-                return out[:10]
+                return out[:16]
             login_candidates = merged(
                 result["login_candidates"],
                 doorbell_login_candidates(secrets_map))
@@ -4635,6 +5442,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/doorbell/test-login":
             self.send_json(doorbell_test_login())
             return
+        if path == "/api/doorbell/test-connection":
+            self.send_json(doorbell_test_connection())
+            return
         if path == "/api/doorbell/qr":
             self.save_doorbell_qr(data.get("code"))
             return
@@ -4681,6 +5491,8 @@ class Handler(BaseHTTPRequestHandler):
             save_settings({"doorbell_enabled": False})
             if data.get("erase"):
                 doorbell_erase_secrets()
+                with _doorbell_diag_lock:
+                    _doorbell_last_diagnostic.clear()
                 with DOORBELL.lock:
                     DOORBELL.last_error = ""
                     DOORBELL.session_id = ""
@@ -5207,13 +6019,13 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <button class="act alt" onclick="testDoorbellLogin()">Testar login</button></p>
 <h3>Passo 3 — Chaves do app (extraídas aqui, sem sair do Umbrel)</h3>
 <p>A sua campainha usa a variante <b>Kement</b> do LiveHome (pacote <code>com.eken.kement</code>). Baixe você mesmo o pacote oficial dessa variante — por exemplo o <b>XAPK do LiveHome/Kement</b> num site de APKs de sua confiança, conferindo se o pacote é <code>com.eken.kement</code> — e envie aqui <b>sem descompactar</b>: eu extraio as duas chaves <b>localmente, neste Umbrel</b>, e guardo cifradas. O arquivo não é guardado nem enviado para lugar nenhum.</p>
-<p>Aceito <b>APK, XAPK, APKS, APKM, ZIP ou DEX</b> (até 120 MB por arquivo). Se o download vier <b>dividido</b> (base.apk + split_*.apk), selecione <b>todos os arquivos de uma vez</b> aqui embaixo, ou envie o ZIP/XAPK com eles dentro. Se der erro, a mensagem diz o que foi achado no pacote — me mande um print dela.</p>
+<p>Aceito <b>APK, XAPK, APKS, APKM, ZIP ou DEX</b> (até 120 MB por arquivo). Se o download vier <b>dividido</b> (base.apk + split_*.apk), selecione <b>todos os arquivos de uma vez</b> aqui embaixo, ou envie o ZIP/XAPK com eles dentro. <b>Na v1.5.2 a leitura ficou mais profunda</b> (também lê as bibliotecas nativas e recursos do pacote): se a conexão falhou antes, <b>reenvie o mesmo pacote</b> aqui e depois toque em <b>Testar conexão</b> no passo 5. Se der erro, a mensagem diz o que foi achado no pacote — me mande um print dela.</p>
 <label>Pacote oficial do LiveHome/Kement (pode selecionar vários arquivos)</label>
 <input id="db-package" type="file" multiple accept=".apk,.xapk,.apks,.apkm,.zip,.dex">
 <p><button class="act" onclick="uploadDoorbellPackage()">Enviar pacote e extrair chaves</button></p>
 <details><summary><b>Ou colar as chaves à mão</b></summary>
 <label>Chave de assinatura do login</label><input id="db-login-key" autocomplete="off">
-<label>Chave do socket</label><input id="db-socket-key" autocomplete="off">
+<label>Chave do canal de avisos (socket) — não é o QR de compartilhamento</label><input id="db-socket-key" autocomplete="off">
 <p><button class="act alt" onclick="saveDoorbellKeys()">Salvar chaves coladas</button></p>
 </details>
 <h3>Passo 4 — Receber o compartilhamento</h3>
@@ -5223,8 +6035,10 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <p><button class="act alt" onclick="uploadDoorbellQrImage()">Enviar imagem do QR</button></p>
 <label>Ou cole o código do QR</label><input id="db-qr-code" autocomplete="off">
 <p><button class="act alt" onclick="saveDoorbellQr()">Salvar código do QR</button></p>
-<h3>Passo 5 — Conectar</h3>
-<p><button class="act" onclick="connectDoorbell()">🔔 Conectar campainha</button>
+<h3>Passo 5 — Testar e conectar</h3>
+<p>Primeiro toque em <b>Testar conexão</b>: ele confere, um por um, o login da conta secundária, o servidor do canal de avisos, o canal em si e se a campainha já aparece compartilhada — e mostra o diagnóstico aqui embaixo, sem nenhuma senha ou chave. Se o login e o canal funcionarem mas <b>nenhum aparelho aparecer</b>, compartilhe da conta proprietária <b>por e-mail</b> para a conta secundária (passo 1) e teste de novo.</p>
+<p><button class="act" onclick="testDoorbellConnection()">🩺 Testar conexão</button>
+<button class="act" onclick="connectDoorbell()">🔔 Conectar campainha</button>
 <button class="act alt" onclick="refreshDoorbell()">Atualizar estado</button>
 <button class="act alt" onclick="disconnectDoorbell(false)">Desconectar</button>
 <button class="act danger" onclick="disconnectDoorbell(true)">Desconectar e apagar dados</button></p>
@@ -5595,7 +6409,8 @@ function renderDoorbell(){
     Wi-Fi: ${dev.ssid?esc(dev.ssid):'—'}${dev.rssi!==null&&dev.rssi!==undefined?' ('+dev.rssi+' dBm)':''} •
     Firmware: ${dev.firmware?esc(dev.firmware):'—'}
     ${d.last_event?`<br>Último aviso: ${esc(d.last_event.label)} em ${esc(String(d.last_event.created_at).replace('T',' '))}`:''}
-    </small></p>`;
+    </small></p>
+    ${(d.diagnostic&&d.diagnostic.lines_pt&&d.diagnostic.lines_pt.length)?`<details open><summary><b>Diagnóstico da última tentativa</b> (sem senhas/chaves — pode mandar print)</summary><pre style="white-space:pre-wrap">${esc(d.diagnostic.lines_pt.join('\n'))}</pre></details>`:''}`;
   $('db-pass-state').textContent=d.has_password?'(já salva; deixe em branco para manter)':'';
   $('doorbellSettings').innerHTML=`
     <h3>Opções da campainha</h3>
@@ -5638,6 +6453,15 @@ async function testDoorbellLogin(){
     const r=await api('/api/doorbell/test-login',{method:'POST',
       headers:{'Content-Type':'application/json'},body:'{}'});
     doorbellMsg((r.ok?'✅ ':'⚠ ')+r.message_pt);
+  }catch(e){doorbellMsg(e.message);}
+}
+async function testDoorbellConnection(){
+  doorbellMsg('Testando login, canal de avisos e aparelho… pode levar alguns segundos.');
+  try{
+    const r=await api('/api/doorbell/test-connection',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:'{}'});
+    doorbellMsg((r.ok?'✅ ':'⚠ ')+r.message_pt);
+    loadDoorbell();
   }catch(e){doorbellMsg(e.message);}
 }
 async function uploadDoorbellPackage(){
