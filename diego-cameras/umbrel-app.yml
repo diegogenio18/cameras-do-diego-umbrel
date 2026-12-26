@@ -2,7 +2,7 @@ manifestVersion: 1
 id: diego-cameras
 category: networking
 name: Câmeras do Diego
-version: "1.5.4"
+version: "1.5.5"
 tagline: "Suas câmeras Yoosee e a campainha LiveHome: alertas, gravações e Google Drive"
 icon: "https://raw.githubusercontent.com/diegogenio18/cameras-do-diego-umbrel/main/diego-cameras/icon.png"
 description: >-
@@ -15,6 +15,16 @@ description: >-
   horário de silêncio e aviso rápido para o APK). Todas as opções são
   ajustáveis no painel, em português.
 releaseNotes: >-
+  v1.5.5: campainha Kement visível no app mas 0 aparelhos no painel:
+  diagnóstico agora mostra o texto de recusa do servidor (saneado,
+  sem senhas/chaves), tenta variações de grupo do app Kement e outras
+  candidatas de login quando a lista vem vazia, tenta aceitar o QR
+  já salvo e re-consulta, e o passo 2 ganha a opção de testar com a
+  conta proprietária (pode derrubar o login do celular; a secundária
+  salva não é apagada). Diagnóstico resumido com detalhes
+  expansíveis. Toque em Testar conexão no passo 5 e mande um print
+  do resumo se continuar 0. Dados, câmeras, gravações e Drive
+  mantidos.
   v1.5.4: corrige o login do canal da campainha Kement quando a nuvem
   aceita mas devolve 0 aparelhos mesmo com a campainha visível no app
   da conta secundária: variações limitadas de payload do canal
