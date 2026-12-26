@@ -2,19 +2,23 @@ manifestVersion: 1
 id: diego-cameras
 category: networking
 name: Câmeras do Diego
-version: "1.5.5"
-tagline: "Suas câmeras Yoosee e a campainha LiveHome: alertas, gravações e Google Drive"
+version: "1.6.0"
+tagline: "Suas câmeras Yoosee: alertas de pessoa, carro e animal, gravações e Google Drive"
 icon: "https://raw.githubusercontent.com/diegogenio18/cameras-do-diego-umbrel/main/diego-cameras/icon.png"
 description: >-
   Recebe as câmeras Yoosee pela Conexão NVR (RTSP), detecta pessoa, carro e
   animal de forma leve (liga/desliga e confiança mínima por câmera), grava
   só eventos e/ou 24 horas com liga/desliga por câmera, controla
   o limite de espaço e envia os alertas ao Google Drive pelo rclone.
-  Também recebe a campainha LiveHome/EKEN pela nuvem com conta secundária
-  compartilhada (toque e movimento com foto quando a nuvem devolve, bateria,
-  horário de silêncio e aviso rápido para o APK). Todas as opções são
-  ajustáveis no painel, em português.
+  Todas as opções são ajustáveis no painel, em português.
 releaseNotes: >-
+  v1.6.0: campainha removida a pedido do Diego ("desisti dela"): a aba
+  Campainha, o assistente, o cliente da nuvem e as rotas da campainha
+  saíram do painel. Na primeira subida desta versão, o app apaga
+  sozinho as configurações e os segredos guardados da campainha
+  (conta, chaves, QR, identificador e estado), os eventos dela e as
+  fotos dela. As 5 câmeras Yoosee, os alertas de pessoa/carro/animal,
+  as gravações, o Google Drive e a senha do painel seguem como antes.
   v1.5.5: campainha Kement visível no app mas 0 aparelhos no painel:
   diagnóstico agora mostra o texto de recusa do servidor (saneado,
   sem senhas/chaves), tenta variações de grupo do app Kement e outras
