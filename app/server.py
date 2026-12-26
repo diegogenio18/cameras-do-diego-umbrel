@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
-"""Câmeras do Diego — app completo para o Umbrel (v1.6.0).
+"""Câmeras do Diego — app completo para o Umbrel (v1.6.1).
 
 Recebe as 5 câmeras Yoosee via RTSP (Conexão NVR), detecta pessoa, carro e
 animal de forma leve (movimento acorda a análise; SSD MobileNet v1 COCO no
 OpenCV DNN confirma, com HOG de reserva só para pessoa), grava eventos e/ou
 24 horas com ffmpeg sem recodificar, controla cota de espaço e envia clipes
 ao Google Drive via rclone quando configurado pelo próprio Diego.
+
+v1.6.1: hora certa e nome da câmera no alerta. O contêiner roda em UTC,
+então nomes de arquivo, horários exibidos e pastas do Drive saíam 3 horas
+na frente do horário do Diego. Agora tudo usa o fuso configurado no
+painel (padrão America/Sao_Paulo, editável em Configurações), no código
+(zoneinfo) e no ffmpeg (TZ do processo + TZ no compose), independente do
+relógio do contêiner. Vídeo e foto de alerta ganham o nome da câmera no
+arquivo (ex.: entrada_2026-12-26_12-29-38-pessoa.mp4), com liga/desliga.
+Arquivos antigos não são renomeados e continuam listando/tocando; na
+exibição, o horário antigo (gravado em UTC) é convertido para o fuso
+configurado. Comparações internas (cooldown, limpeza, idade) seguem em
+tempo absoluto (epoch/mtime), sem misturar relógio de parede.
 
 v1.6.0: campainha removida a pedido do Diego ("desisti dela", 2026-12-25):
 aba, assistente, cliente da nuvem, thread de reconexão e rotas da
@@ -61,16 +73,18 @@ import sqlite3
 import subprocess
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as _xml_escape
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8765"))
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -311,6 +325,8 @@ DEFAULT_SETTINGS = {
     "events_per_day_estimate": 100,
     "auto_rediscover": True,          # achar a câmera sozinho se o IP mudar
     "rediscover_interval_minutes": 10,
+    "timezone": "America/Sao_Paulo",  # fuso de nomes/horários (editável)
+    "alert_name_camera": True,        # nome da câmera no vídeo/foto de alerta
 }
 
 def get_settings():
@@ -324,9 +340,21 @@ def get_settings():
                     pass
     if out.get("drive_send_kinds") not in ("pessoa", "todos", "nenhum"):
         out["drive_send_kinds"] = "pessoa"
+    # Fuso inválido guardado (edição manual do banco etc.) nunca quebra o
+    # painel: volta para o padrão na leitura.
+    try:
+        out["timezone"] = validate_timezone(out.get("timezone"))
+    except ValueError:
+        out["timezone"] = DEFAULT_TIMEZONE
+    out["alert_name_camera"] = bool(out.get("alert_name_camera", True))
     return out
 
 def save_settings(data):
+    data = dict(data or {})
+    if "timezone" in data:
+        # Levanta ValueError com mensagem em português; a rota devolve
+        # 400 e nada é salvo (o fuso anterior continua valendo).
+        data["timezone"] = validate_timezone(data.get("timezone"))
     with _db_lock, db() as c:
         for k, v in data.items():
             if k not in DEFAULT_SETTINGS:
@@ -335,6 +363,155 @@ def save_settings(data):
                 continue
             c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
                       (k, json.dumps(v)))
+
+# --------------------------------------------------------------------------
+# Fuso horário (v1.6.1)
+#
+# O contêiner roda em UTC; sem isto, nomes de arquivo e horários exibidos
+# saíam 3 horas na frente do horário do Diego (America/Sao_Paulo, UTC-3).
+# Regra: nome de arquivo, horário exibido, alerta, foto, gravação 24h
+# (ffmpeg recebe TZ), pasta/data do Drive e log usam o fuso configurado
+# no painel (padrão America/Sao_Paulo). Comparações internas de duração
+# e idade (cooldown, limpeza por retenção/cota, buffer) continuam em
+# tempo absoluto (time.time()/mtime), que não depende de fuso — assim a
+# retenção não muda com a troca de fuso. Instantes novos são guardados
+# com o deslocamento (ex.: 2026-12-26T12:29:38-03:00); instantes antigos
+# sem deslocamento foram gravados com o relógio UTC do contêiner e, na
+# exibição, são interpretados como UTC e convertidos. Arquivos antigos
+# NÃO são renomeados.
+# --------------------------------------------------------------------------
+DEFAULT_TIMEZONE = "America/Sao_Paulo"
+_tz_cache = {}
+
+def validate_timezone(name):
+    """Nome de fuso válido (ex.: America/Sao_Paulo) ou ValueError com
+    mensagem amigável. Não aceita caminho nem texto livre."""
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("Informe o fuso horário (ex.: America/Sao_Paulo).")
+    if not re.fullmatch(r"[A-Za-z0-9_+\-/]+", name) or ".." in name:
+        raise ValueError(
+            "Fuso horário inválido: %r. Use um nome como "
+            "America/Sao_Paulo (cidade do Brasil) ou America/Fortaleza."
+            % name)
+    try:
+        ZoneInfo(name)
+    except Exception:
+        # Sem base de fusos no contêiner, o padrão ainda funciona pelo
+        # deslocamento fixo abaixo; qualquer outro nome é recusado com
+        # mensagem clara em vez de quebrar o painel.
+        if name != DEFAULT_TIMEZONE:
+            raise ValueError(
+                "Fuso horário não reconhecido: %r. Confira a grafia "
+                "(ex.: America/Sao_Paulo, America/Fortaleza, "
+                "America/Manaus) e tente de novo; nada foi salvo." % name)
+    return name
+
+def load_timezone(name):
+    """tzinfo do nome, com cache. Reserva segura: America/Sao_Paulo sem
+    base de fusos vira UTC-3 fixo (o Brasil não tem horário de verão
+    desde 2019), para o painel nunca voltar às 3 horas na frente."""
+    name = str(name or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
+    if name not in _tz_cache:
+        try:
+            _tz_cache[name] = ZoneInfo(name)
+        except Exception:
+            if name == DEFAULT_TIMEZONE:
+                _tz_cache[name] = timezone(timedelta(hours=-3), name)
+            else:
+                raise
+    return _tz_cache[name]
+
+def configured_timezone(settings=None):
+    """(nome, tzinfo) do fuso configurado; qualquer problema cai para o
+    padrão, sem quebrar quem só quer saber a hora."""
+    name = DEFAULT_TIMEZONE
+    try:
+        if settings is None:
+            settings = get_settings()
+        name = validate_timezone(settings.get("timezone"))
+    except Exception:
+        name = DEFAULT_TIMEZONE
+    return name, load_timezone(name)
+
+def now_local(settings=None):
+    """Agora, no fuso configurado (com deslocamento)."""
+    return datetime.now(configured_timezone(settings)[1])
+
+def to_local(dt, settings=None):
+    """Converte um instante para o fuso configurado. Sem deslocamento =
+    registro antigo, gravado com o relógio UTC do contêiner: interpreta
+    como UTC antes de converter (corrige a exibição do histórico)."""
+    _name, tz = configured_timezone(settings)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(tz)
+
+def local_iso(dt, settings=None):
+    """Instante como texto local sem deslocamento (exibição/APK)."""
+    return to_local(dt, settings).replace(tzinfo=None).isoformat(
+        timespec="seconds")
+
+def camera_slug(name, cam_id=None):
+    """Nome da câmera seguro para arquivo: minúsculas, sem acento,
+    espaços e símbolos viram hífen (frente e beco -> frente-e-beco)."""
+    text = unicodedata.normalize("NFKD", str(name or ""))
+    text = text.encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)[:40].strip("-")
+    if not slug:
+        slug = "camera-%d" % cam_id if cam_id else "camera"
+    return slug
+
+def alert_base_name(cam, when, kind, settings=None):
+    """Base do nome do alerta (sem extensão), ex.:
+    entrada_2026-12-26_12-29-38-pessoa. Com o liga/desliga desligado,
+    volta ao formato antigo, sem a câmera. `when` com deslocamento é
+    convertido para o fuso configurado; sem deslocamento é tratado como
+    horário de parede já local (compatível com chamadas antigas)."""
+    if when.tzinfo is not None:
+        when = to_local(when, settings).replace(tzinfo=None)
+    suffix = kind if kind in ("pessoa", "carro", "animal") else "pessoa"
+    stamp = when.strftime("%Y-%m-%d_%H-%M-%S")
+    include = True
+    if settings is not None:
+        include = bool(settings.get("alert_name_camera", True))
+    if include:
+        return "%s_%s-%s" % (camera_slug(cam.get("name"), cam.get("id")),
+                             stamp, suffix)
+    return "%s-%s" % (stamp, suffix)
+
+_MEDIA_NAME_RE = re.compile(
+    r"^(?:(?P<camera>[a-z0-9][a-z0-9-]*)_)?"
+    r"(?P<stamp>\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})"
+    r"(?:-(?P<kind>pessoa|carro|animal))?"
+    r"(?:-(?P<seq>\d+))?\.(?P<ext>mp4|jpg)$")
+
+def parse_media_filename(name):
+    """Lê nome novo (com câmera) e antigo (sem câmera) de vídeo/foto.
+    Devolve dict com camera/stamp/kind/seq/ext ou None se não casar."""
+    m = _MEDIA_NAME_RE.match(os.path.basename(str(name or "")))
+    if not m:
+        return None
+    try:
+        datetime.strptime(m.group("stamp"), "%Y-%m-%d_%H-%M-%S")
+    except ValueError:
+        return None
+    return {"camera": m.group("camera") or "",
+            "stamp": m.group("stamp"),
+            "kind": m.group("kind") or "",
+            "seq": int(m.group("seq")) if m.group("seq") else 0,
+            "ext": m.group("ext")}
+
+def unique_media_path(path):
+    """Não sobrescreve: mesmo segundo/câmera/tipo ganha -2, -3..."""
+    if not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(path)
+    n = 2
+    while os.path.exists("%s-%d%s" % (root, n, ext)):
+        n += 1
+    return "%s-%d%s" % (root, n, ext)
 
 def get_cameras():
     with db() as c:
@@ -456,10 +633,19 @@ def redact(text):
     return re.sub(r"rtsp://[^@\s]+@", "rtsp://***@", str(text))
 
 def log(msg):
-    print("[%s] %s" % (datetime.now().strftime("%H:%M:%S"), redact(msg)), flush=True)
+    try:
+        stamp = now_local().strftime("%H:%M:%S")
+    except Exception:
+        stamp = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    print("[%s] %s" % (stamp, redact(msg)), flush=True)
 
 def schedule_active(schedule, now=None):
-    now = now or datetime.now()
+    # Horário da câmera é horário de parede do Diego: avalia no fuso
+    # configurado, não no relógio UTC do contêiner.
+    if now is None:
+        now = now_local()
+    elif now.tzinfo is not None:
+        now = to_local(now)
     m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$", schedule or "")
     if not m:
         return True
@@ -509,13 +695,16 @@ class CameraWorkers:
         self.lock = threading.Lock()
         self.status = {}         # cam_id -> texto de estado
 
-    def _signature(self, cam, kind):
+    def _signature(self, cam, kind, settings=None):
+        # O fuso entra na assinatura: trocar o fuso reinicia o ffmpeg
+        # para os nomes dos segmentos já nascerem na hora certa.
         return json.dumps([cam.get("host"), cam.get("port"), cam.get("username"),
                            bool(cam.get("password_enc")), cam.get("path_mode"),
                            cam.get("custom_path"), cam.get("transport"),
-                           cam.get("quality"), kind], sort_keys=True)
+                           cam.get("quality"), kind,
+                           configured_timezone(settings)[0]], sort_keys=True)
 
-    def _start(self, cam, kind):
+    def _start(self, cam, kind, settings=None):
         cam_id = cam["id"]
         if kind == "rec24":
             out_dir = os.path.join(DATA_DIR, "recordings", "cam%d" % cam_id)
@@ -532,10 +721,14 @@ class CameraWorkers:
         cmd += ["-an", "-c:v", "copy", "-f", "segment", "-segment_time", segment,
                 "-segment_format", "mp4", "-reset_timestamps", "1",
                 "-strftime", "1", pattern]
+        # TZ no processo: o -strftime do ffmpeg nomeia os segmentos
+        # (24h e buffer) no fuso configurado, mesmo com o contêiner
+        # em UTC. O buffer casa com o horário de parede do evento.
+        env = dict(os.environ, TZ=configured_timezone(settings)[0])
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
+                                stderr=subprocess.DEVNULL, env=env)
         self.procs[(cam_id, kind)] = proc
-        self.signatures[(cam_id, kind)] = self._signature(cam, kind)
+        self.signatures[(cam_id, kind)] = self._signature(cam, kind, settings)
         log("Câmera %d: %s iniciado" % (cam_id, "gravação 24h" if kind == "rec24" else "buffer de eventos"))
 
     def _stop(self, key):
@@ -550,6 +743,7 @@ class CameraWorkers:
 
     def reconcile(self):
         cameras = get_cameras()
+        settings = get_settings()
         with self.lock:
             wanted = {}
             for cam in cameras:
@@ -561,7 +755,7 @@ class CameraWorkers:
                     wanted[(cam["id"], "buffer")] = cam
             for key in list(self.procs):
                 cam = wanted.get(key)
-                if cam is None or self.signatures.get(key) != self._signature(cam, key[1]):
+                if cam is None or self.signatures.get(key) != self._signature(cam, key[1], settings):
                     self._stop(key)
                 elif self.procs[key].poll() is not None:
                     # ffmpeg caiu (câmera fora do ar etc.): reinicia na próxima volta
@@ -570,7 +764,7 @@ class CameraWorkers:
             for key, cam in wanted.items():
                 if key not in self.procs:
                     try:
-                        self._start(cam, key[1])
+                        self._start(cam, key[1], settings)
                     except Exception as exc:
                         log("Câmera %d: falha ao iniciar %s (%s)" % (key[0], key[1], exc))
             # Limpa segmentos antigos do buffer (mantém ~3 minutos)
@@ -1374,7 +1568,7 @@ def rediscover_camera(cam_id, now=None, force=False, scanner=None,
                 chosen = passed[0]  # único candidato; série não acessível
         elif len(passed) == 1:
             chosen = passed[0]
-        when = datetime.now().strftime("%d/%m/%Y às %H:%M")
+        when = now_local().strftime("%d/%m/%Y às %H:%M")
         if chosen:
             new_host, device_id = chosen
             notice = ("IP atualizado automaticamente de %s para %s em %s."
@@ -1384,7 +1578,7 @@ def rediscover_camera(cam_id, now=None, force=False, scanner=None,
                     "UPDATE cameras SET host=?, device_id=?, ip_notice=?, "
                     "ip_updated_at=? WHERE id=?",
                     (new_host, device_id or stored_id, notice,
-                     datetime.now().isoformat(timespec="seconds"), cam_id))
+                     now_local().isoformat(timespec="seconds"), cam_id))
             log("Câmera %d: %s" % (cam_id, notice))
             return {"status": "updated", "old_host": old_host, "host": new_host}
         if len(passed) > 1:
@@ -1454,12 +1648,20 @@ def rediscovery_monitor_loop():
             log("Monitor de IP: %s" % exc)
         time.sleep(60)
 
-def build_event_clip(cam, event_time, settings, kind="pessoa"):
-    """Monta o clipe do evento a partir do buffer (antes + depois)."""
+def build_event_clip(cam, event_time, settings, kind="pessoa",
+                     base_name=None):
+    """Monta o clipe do evento a partir do buffer (antes + depois).
+
+    Os segmentos do buffer são nomeados pelo ffmpeg no fuso configurado
+    (TZ do processo), então a comparação é de horário de parede local:
+    event_time com deslocamento é convertido para esse relógio; sem
+    deslocamento já é tratado como horário de parede local."""
     cam_id = cam["id"]
     before = int(settings["seconds_before"])
     after = int(settings["seconds_after"])
     buf_dir = os.path.join(DATA_DIR, "buffer", "cam%d" % cam_id)
+    if event_time.tzinfo is not None:
+        event_time = to_local(event_time, settings).replace(tzinfo=None)
     start = event_time - timedelta(seconds=before)
     end = event_time + timedelta(seconds=after)
     # Espera os segundos depois E o segmento do buffer fechar (um segmento
@@ -1491,11 +1693,12 @@ def build_event_clip(cam, event_time, settings, kind="pessoa"):
         return ""
     out_dir = os.path.join(DATA_DIR, "events", "cam%d" % cam_id)
     os.makedirs(out_dir, exist_ok=True)
-    # Tipo no nome do arquivo: o alerta pelo Drive já diz o que foi
-    # (ex.: 2026-12-25_10-00-00-pessoa.mp4, -carro, -animal).
-    suffix = kind if kind in DETECTION_KINDS else "pessoa"
-    out_path = os.path.join(
-        out_dir, event_time.strftime("%Y-%m-%d_%H-%M-%S") + "-" + suffix + ".mp4")
+    # Câmera + data/hora local + tipo no nome do arquivo: o alerta pelo
+    # Drive já diz onde e o que foi (ex.:
+    # entrada_2026-12-26_12-29-38-pessoa.mp4). Sem sobrescrever em
+    # colisão de mesmo segundo (ganha -2, -3...).
+    base = base_name or alert_base_name(cam, event_time, kind, settings)
+    out_path = unique_media_path(os.path.join(out_dir, base + ".mp4"))
     list_path = out_path + ".txt"
     with open(list_path, "w") as f:
         for seg in segments:
@@ -1517,7 +1720,7 @@ def build_event_clip(cam, event_time, settings, kind="pessoa"):
 
 def register_event(cam, settings, detection=None):
     cam_id = cam["id"]
-    now = datetime.now()
+    now = now_local(settings)
     detection = detection or {"kind": "pessoa", "label": "Pessoa",
                               "confidence": 0, "box": None}
     kind = detection.get("kind") if detection.get("kind") in DETECTION_KINDS else "pessoa"
@@ -1530,8 +1733,11 @@ def register_event(cam, settings, detection=None):
     snap_rel = ""
     snap_dir = os.path.join(DATA_DIR, "snapshots", "cam%d" % cam_id)
     os.makedirs(snap_dir, exist_ok=True)
-    snap_path = os.path.join(
-        snap_dir, now.strftime("%Y-%m-%d_%H-%M-%S") + "-" + kind + ".jpg")
+    # Foto com o mesmo nome-base do vídeo (só muda a extensão), para o
+    # par casar no Umbrel e no Drive.
+    base_name = alert_base_name(cam, now, kind, settings)
+    snap_path = unique_media_path(
+        os.path.join(snap_dir, base_name + ".jpg"))
     if take_snapshot(cam, snap_path):
         annotate_snapshot(snap_path, detection)
         snap_rel = os.path.relpath(snap_path, DATA_DIR)
@@ -1547,7 +1753,8 @@ def register_event(cam, settings, detection=None):
         % (cam_id, label.lower(), event_id, confidence * 100))
     if cam.get("rec_event"):
         def finish():
-            clip_rel = build_event_clip(cam, now, settings, kind)
+            clip_rel = build_event_clip(cam, now, settings, kind,
+                                        base_name=base_name)
             with _db_lock, db() as c:
                 c.execute("UPDATE events SET clip=? WHERE id=?", (clip_rel, event_id))
             maybe_enqueue_drive_event(event_id)
@@ -1929,7 +2136,9 @@ def write_rclone_conf(client_id, client_secret, token, remote="gdrive"):
     return remote
 
 def drive_destination(settings, cam_id, filename, when=None):
-    when = when or datetime.now()
+    # Pasta de data no fuso configurado. `when` antigo sem deslocamento
+    # (gravado em UTC) é convertido; sem `when`, usa o agora local.
+    when = to_local(when, settings) if when is not None else now_local(settings)
     cam = get_camera(cam_id) or {}
     fallback = "Câmera %d" % cam_id
     name = re.sub(r"[^\w\- ]", "", cam.get("name") or fallback).strip() or fallback
@@ -2050,10 +2259,21 @@ def list_drive_videos(limit=None):
             "date": parts[1] if len(parts) > 2 else "",
             "size": size,
             "size_mb": round(size / 1e6, 1),
-            "modified": e.get("ModTime") or "",
+            "modified": _drive_modified_local(e.get("ModTime"), settings),
         })
     items.sort(key=lambda x: x["modified"], reverse=True)
     return items[:limit]
+
+def _drive_modified_local(mod_time, settings):
+    """ModTime do rclone (UTC, com Z) -> texto no fuso configurado."""
+    text = str(mod_time or "").strip()
+    if not text:
+        return ""
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    return local_iso(dt, settings)
 
 def drive_video_size(rel):
     """Tamanho do vídeo no Drive (para Range), ou None se não achar."""
@@ -2101,7 +2321,7 @@ def drive_worker_once():
     if settings["drive_mode"] == "tudo":
         _total, files = recordings_usage()
         sent = 0
-        for _mtime, path, _size in files:
+        for mtime, path, _size in files:
             if sent >= 3:
                 break
             rel = os.path.relpath(path, DATA_DIR)
@@ -2113,8 +2333,10 @@ def drive_worker_once():
             if row and row["drive_status"] in ("enviado", "pendente"):
                 continue
             m = re.match(r"recordings/cam(\d+)/", rel)
-            dest = drive_destination(settings, int(m.group(1)) if m else 0,
-                                     os.path.basename(rel))
+            dest = drive_destination(
+                settings, int(m.group(1)) if m else 0,
+                os.path.basename(rel),
+                datetime.fromtimestamp(mtime, timezone.utc))
             ok, error = drive_upload(rel, dest)
             with _db_lock, db() as c:
                 c.execute("INSERT OR REPLACE INTO recordings_meta(path,protected,drive_status,drive_error) "
@@ -2229,6 +2451,7 @@ def status_extra(cameras, probe=None):
     }
 
 def list_recordings():
+    settings = get_settings()
     items = []
     with db() as c:
         meta = {r["path"]: dict(r) for r in c.execute("SELECT * FROM recordings_meta")}
@@ -2250,18 +2473,31 @@ def list_recordings():
                                 or event_clips.get(rel, {}).get("drive_status")
                                 or "nao-enfileirado")
                 ev = event_clips.get(rel, {})
+                # Nome novo (com câmera) e antigo (sem) são reconhecidos;
+                # o tipo pode vir do nome quando não há evento no banco.
+                parsed = parse_media_filename(name) or {}
+                mtime = os.path.getmtime(path)
                 items.append({
                     "path": rel,
+                    "name": name,
                     "camera": cam["name"] if cam else "?",
                     "kind": kind,
-                    "event_kind": ev.get("kind") or ("pessoa" if kind == "evento" else None),
+                    "event_kind": ev.get("kind") or parsed.get("kind")
+                    or ("pessoa" if kind == "evento" else None),
                     "label": ev.get("label") or ("Pessoa" if kind == "evento" else None),
                     "size_mb": round(os.path.getsize(path) / 1e6, 1),
-                    "modified": datetime.fromtimestamp(os.path.getmtime(path)).isoformat(timespec="seconds"),
+                    # Instante real do arquivo, exibido no fuso
+                    # configurado (arquivo antigo também mostra certo).
+                    "modified": local_iso(
+                        datetime.fromtimestamp(mtime, timezone.utc),
+                        settings),
                     "protected": protected,
                     "drive_status": drive_status,
+                    "_mtime": mtime,
                 })
-    items.sort(key=lambda x: x["modified"], reverse=True)
+    items.sort(key=lambda x: x["_mtime"], reverse=True)
+    for item in items:
+        item.pop("_mtime", None)
     return items[:300]
 
 def safe_data_path(rel):
@@ -2310,7 +2546,7 @@ PWA_MANIFEST = {
 }
 
 SERVICE_WORKER_JS = r"""
-const CACHE = 'cameras-shell-v1.6.0';
+const CACHE = 'cameras-shell-v1.6.1';
 const SHELL = ['/', '/manifest.webmanifest', '/icons/icon-192.png',
                '/icons/icon-512.png', '/icons/icon-maskable-512.png'];
 self.addEventListener('install', e => {
@@ -2460,6 +2696,9 @@ class Handler(BaseHTTPRequestHandler):
             settings = get_settings()
             payload = {
                 "version": APP_VERSION,
+                "timezone": configured_timezone(settings)[0],
+                "now_local": now_local(settings).strftime(
+                    "%d/%m/%Y às %H:%M:%S"),
                 "opencv": HAS_CV2,
                 "rclone_configured": rclone_configured(),
                 "disk": disk_status(),
@@ -2501,8 +2740,14 @@ class Handler(BaseHTTPRequestHandler):
                     rows = [dict(r) for r in c.execute(
                         "SELECT * FROM events ORDER BY id DESC LIMIT 200")]
             names = {c["id"]: c["name"] for c in get_cameras()}
+            settings = get_settings()
             for r in rows:
                 r["camera"] = names.get(r["camera_id"], "?")
+                try:
+                    r["created_at"] = local_iso(
+                        datetime.fromisoformat(r["created_at"]), settings)
+                except (TypeError, ValueError):
+                    pass
                 r["protected"] = bool(r["protected"])
                 r["kind"] = r.get("kind") or "pessoa"
                 r["label"] = r.get("label") or "Pessoa"
@@ -2849,7 +3094,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(talk_test_camera(cam))
             return
         if path == "/api/settings":
-            save_settings(data)
+            try:
+                save_settings(data)
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
             self.send_json(get_settings())
             return
         if path == "/api/recordings/protect":
@@ -3120,6 +3369,8 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <p>Para caber na memória do Umbrel, o app analisa o vídeo leve em poucos quadros por segundo. Primeiro ele percebe <b>movimento</b>; só então um modelo leve (SSD MobileNet) confere se é <b>pessoa, carro/moto/ônibus/caminhão ou animal</b> (cachorro, gato, pássaro etc.). Em cada câmera você liga quais tipos quer e a <b>confiança mínima</b>: confiança maior = menos alerta falso, mas pode perder quem está longe. Comece com <b>pessoa ligada</b> (padrão) e ligue carro/animal só nas câmeras que veem rua ou quintal, testando um de cada vez. A detecção pode falhar com objeto longe, parcialmente escondido ou à noite. Se o modelo falhar, o app avisa aqui e volta a detectar só pessoa, do jeito antigo.</p>
 <h3>Conectar o Google Drive</h3>
 <p>Use o <b>assistente fácil</b> na aba <b>Google Drive</b>: ele mostra 4 passos com links diretos para criar sua chave gratuita no Google Cloud (uma única vez), você cola o ID e a chave secreta só no painel, autoriza na tela do Google e cola de volta o endereço da página final. Não precisa instalar nada no computador nem usar terminal. A chave compartilhada antiga do rclone bateu o limite de login do Google, por isso a chave precisa ser sua. Nunca envie senha, chave ou código no chat nem para ninguém.</p>
+<h3>Hora certa e nome dos arquivos</h3>
+<p>O Umbrel roda em horário universal (UTC), que é 3 horas na frente do horário daqui. Por isso, antes, os vídeos saíam nomeados 3 horas adiantados. Agora o painel usa o <b>fuso horário</b> das Configurações (padrão <b>America/Sao_Paulo</b>) nos nomes das gravações 24 horas, dos vídeos e fotos de alerta, nos horários exibidos e nas pastas do Google Drive. Confira a hora atual do painel na barra vermelha, no topo. Vídeo e foto de alerta levam o nome da câmera no arquivo (ex.: <code>entrada_2026-12-26_12-29-38-pessoa.mp4</code>); dá para desligar em Configurações. Os arquivos antigos <b>não foram renomeados</b> — continuam tocando normalmente —, mas o horário exibido deles já aparece corrigido.</p>
 <h3>Segurança</h3>
 <p>Use este painel só na rede de casa ou pelo Tailscale. Não abra portas do roteador para ele nem para as câmeras.</p>
 </div>
@@ -3319,6 +3570,9 @@ function renderSettings(){
     <label>Câmeras detectando ao mesmo tempo (comece com 1)</label><input id="s-maxdet" type="number" min="1" max="5" value="${s.max_detection_cameras}">
     <label>Espera mínima entre alertas da mesma câmera (segundos)</label><input id="s-cooldown" type="number" value="${s.event_cooldown_seconds}">
     <label>Alertas por dia estimados (para a conta de espaço)</label><input id="s-eventsday" type="number" value="${s.events_per_day_estimate}">
+    <label>Fuso horário (nomes dos arquivos e horários exibidos)</label><input id="s-timezone" type="text" value="${esc(s.timezone||'America/Sao_Paulo')}" placeholder="America/Sao_Paulo">
+    <p><small>O Umbrel roda em horário universal (UTC), 3 horas na frente do seu. Este fuso corrige nomes de gravações, alertas, fotos e pastas do Drive. Padrão: <b>America/Sao_Paulo</b>. Outros exemplos: America/Fortaleza, America/Manaus, America/Rio_Branco. Se digitar errado, nada é salvo e aparece o motivo aqui embaixo.</small></p>
+    ${switchRow('Nome da câmera no vídeo e na foto de alerta (ex.: entrada_2026-12-26_12-29-38-pessoa.mp4)','s-alertname',s.alert_name_camera)}
     ${switchRow('Achar câmera sozinho se o IP mudar','s-rediscover',s.auto_rediscover)}
     <label>Espera mínima entre procuras da mesma câmera (minutos)</label><input id="s-rediscover-min" type="number" min="1" max="1440" value="${s.rediscover_interval_minutes}">
     <p><small>Se uma câmera parar de responder, o app procura ela de novo na rede de casa e confirma pelas credenciais cadastradas antes de trocar o IP. Se duas câmeras aceitarem a mesma senha, ele não troca sozinho e avisa aqui no painel. Senhas diferentes em cada câmera evitam essa dúvida.</small></p>
@@ -3339,7 +3593,7 @@ function renderSettings(){
       <option value="todos" ${d.drive_send_kinds==='todos'?'selected':''}>Todos: pessoa, carro e animal</option>
       <option value="nenhum" ${d.drive_send_kinds==='nenhum'?'selected':''}>Nenhum alerta</option>
     </select>
-    <p><small>O nome do clipe enviado já diz o tipo (termina em -pessoa, -carro ou -animal).</small></p>
+    <p><small>O nome do clipe enviado já diz a câmera, a data/hora e o tipo (ex.: entrada_2026-12-26_12-29-38-pessoa.mp4), e a pasta do dia usa o fuso das Configurações.</small></p>
     <label>Nome do remote no rclone</label><input id="d-remote" value="${esc(d.drive_remote)}">
     <label>Pasta no Google Drive</label><input id="d-folder" value="${esc(d.drive_folder)}">
     ${switchRow('Ver vídeos do Drive no app do celular','d-browse',d.drive_browse_enabled)}
@@ -3349,15 +3603,18 @@ function renderSettings(){
     <p><button class="act" onclick="saveDriveSettings()">Salvar opções do Drive</button></p>`;
 }
 async function saveSettings(){
-  settings=await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-    storage_limit_gb:Number($('s-limit').value),auto_delete_old:$('s-autodel').checked,
-    space_warning:$('s-warn').checked,seconds_before:Number($('s-before').value),
-    seconds_after:Number($('s-after').value),detection_fps:Number($('s-fps').value),
-    max_detection_cameras:Number($('s-maxdet').value),event_cooldown_seconds:Number($('s-cooldown').value),
-    events_per_day_estimate:Number($('s-eventsday').value),
-    auto_rediscover:$('s-rediscover').checked,
-    rediscover_interval_minutes:Number($('s-rediscover-min').value)})});
-  $('settingsMsg').textContent='Salvo ✅'; loadStatus();
+  try{
+    settings=await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      storage_limit_gb:Number($('s-limit').value),auto_delete_old:$('s-autodel').checked,
+      space_warning:$('s-warn').checked,seconds_before:Number($('s-before').value),
+      seconds_after:Number($('s-after').value),detection_fps:Number($('s-fps').value),
+      max_detection_cameras:Number($('s-maxdet').value),event_cooldown_seconds:Number($('s-cooldown').value),
+      events_per_day_estimate:Number($('s-eventsday').value),
+      timezone:$('s-timezone').value.trim(),alert_name_camera:$('s-alertname').checked,
+      auto_rediscover:$('s-rediscover').checked,
+      rediscover_interval_minutes:Number($('s-rediscover-min').value)})});
+    $('settingsMsg').textContent='Salvo ✅'; loadStatus();
+  }catch(e){$('settingsMsg').textContent='⚠ '+e.message;}
 }
 async function saveDriveSettings(){
   settings=await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
@@ -3406,7 +3663,7 @@ async function retryDrive(){
 async function loadStatus(){
   const st=await api('/api/status');
   if(st.detection_model){$('modelState').innerHTML='<b>Modelo de detecção:</b> '+esc(st.detection_model.message);}
-  $('statusLine').textContent=`v${st.version} • Gravações ${st.disk.recordings_gb}/${st.disk.limit_gb} GB • Drive ${st.rclone_configured?'configurado':'não configurado'}${st.detection_model&&!st.detection_model.available?' • ⚠ modelo indisponível (só pessoa)':''}${st.disk.warning?' • ⚠ espaço acabando':''}`;
+  $('statusLine').textContent=`v${st.version} • ${st.now_local||''} (${st.timezone||''}) • Gravações ${st.disk.recordings_gb}/${st.disk.limit_gb} GB • Drive ${st.rclone_configured?'configurado':'não configurado'}${st.detection_model&&!st.detection_model.available?' • ⚠ modelo indisponível (só pessoa)':''}${st.disk.warning?' • ⚠ espaço acabando':''}`;
   $('driveState').innerHTML=st.rclone_configured
     ?'<b>Estado:</b> Google Drive conectado ✅ (ligue ou desligue o envio aqui em cima, do seu jeito)'
     :'<b>Estado:</b> ainda não conectado — siga os 4 passos aqui embaixo.';

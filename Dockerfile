@@ -2,7 +2,7 @@ FROM python:3.12-slim-bookworm
 
 # ffmpeg grava/transmite sem recodificar; rclone envia ao Google Drive.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg rclone ca-certificates curl gosu \
+ && apt-get install -y --no-install-recommends ffmpeg rclone ca-certificates curl gosu tzdata \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -32,7 +32,7 @@ RUN chmod +x /entrypoint.sh
 # /data (a pasta do Umbrel pode nascer com outro dono) e em seguida executa
 # o servidor como o usuário cameras (uid 1000), nunca como root.
 
-ENV DATA_DIR=/data PORT=8765 PYTHONUNBUFFERED=1
+ENV DATA_DIR=/data PORT=8765 PYTHONUNBUFFERED=1 TZ=America/Sao_Paulo
 VOLUME ["/data"]
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \

@@ -13,12 +13,17 @@ services:
       # a tela de login do Umbrel e não conseguiria entrar).
       PROXY_AUTH_ADD: "false"
   web:
-    image: ghcr.io/diegogenio18/cameras-do-diego:1.6.0
+    image: ghcr.io/diegogenio18/cameras-do-diego:1.6.1
     restart: on-failure
     stop_grace_period: 1m
     environment:
       DATA_DIR: /data
       PORT: "8765"
+      # Fuso do contêiner: sem isto ele roda em UTC e os nomes das
+      # gravações saem 3 horas na frente. O painel também aplica o
+      # fuso configurado nele (padrão America/Sao_Paulo) no código e
+      # no ffmpeg, então a hora fica certa mesmo se este TZ mudar.
+      TZ: America/Sao_Paulo
     volumes:
       - ${APP_DATA_DIR}/data:/data
     # Limites pensados para o HP Pro 3410 (4 GB RAM, ~1 GB livre).

@@ -2,7 +2,7 @@ manifestVersion: 1
 id: diego-cameras
 category: networking
 name: Câmeras do Diego
-version: "1.6.0"
+version: "1.6.1"
 tagline: "Suas câmeras Yoosee: alertas de pessoa, carro e animal, gravações e Google Drive"
 icon: "https://raw.githubusercontent.com/diegogenio18/cameras-do-diego-umbrel/main/diego-cameras/icon.png"
 description: >-
@@ -12,6 +12,17 @@ description: >-
   o limite de espaço e envia os alertas ao Google Drive pelo rclone.
   Todas as opções são ajustáveis no painel, em português.
 releaseNotes: >-
+  v1.6.1: hora certa e nome da câmera no alerta. O contêiner rodava em
+  UTC, então nomes de arquivo, horários exibidos e pastas do Drive
+  saíam 3 horas na frente. Agora tudo usa o fuso configurado no painel
+  (padrão America/Sao_Paulo, editável em Configurações, com validação),
+  no código e no ffmpeg, independente do relógio do contêiner; a hora
+  atual do painel aparece na barra do topo para conferir. Vídeo e foto
+  de alerta ganham o nome da câmera no arquivo (ex.:
+  entrada_2026-12-26_12-29-38-pessoa.mp4), com liga/desliga em
+  Configurações. Arquivos antigos não são renomeados e continuam
+  listando e tocando, com o horário exibido já corrigido. Câmeras,
+  alertas, gravações, Drive e senha do painel mantidos.
   v1.6.0: campainha removida a pedido do Diego ("desisti dela"): a aba
   Campainha, o assistente, o cliente da nuvem e as rotas da campainha
   saíram do painel. Na primeira subida desta versão, o app apaga
