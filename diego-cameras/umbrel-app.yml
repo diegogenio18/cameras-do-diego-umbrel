@@ -1,7 +1,7 @@
 manifestVersion: 1
 id: diego-cameras
 category: networking
-name: Câmeras do Diego
+name: Cam D
 version: "1.6.1"
 tagline: "Suas câmeras Yoosee: alertas de pessoa, carro e animal, gravações e Google Drive"
 icon: "https://raw.githubusercontent.com/diegogenio18/cameras-do-diego-umbrel/main/diego-cameras/icon.png"
