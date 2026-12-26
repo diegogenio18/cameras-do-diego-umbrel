@@ -39,5 +39,5 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/diegogenio18/cameras-do-diego:1.6.0
+            ghcr.io/diegogenio18/cameras-do-diego:1.6.1
             ghcr.io/diegogenio18/cameras-do-diego:latest
