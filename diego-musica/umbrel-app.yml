@@ -1,14 +1,16 @@
 manifestVersion: 1
 id: diego-musica
 category: media
-name: Música D
-version: "1.0.0"
-tagline: "Sua música no Umbrel: biblioteca, playlists, retrospectiva e letra karaokê"
+name: Lírio
+version: "1.1.0"
+tagline: "Sua música no Umbrel: biblioteca, playlists, vinil, retrospectiva e letra karaokê"
 icon: "http://10.0.0.81:27021/musica-icon.png"
 description: >-
   App de música do Diego hospedado no Umbrel. Abre a interface do
-  Música D: biblioteca das suas MP3 (pasta Music/Musica-D ou enviadas
-  pelo app), playlists, favoritos, retrospectiva semanal, mensal e
+  Lírio: biblioteca das suas músicas (pasta Music/Musica-D ou enviadas
+  pelo app; MP3, M4A, OGG, FLAC, WMA e outros formatos, com o formato
+  real reconhecido e conversão no Umbrel quando precisa), playlists,
+  favoritos, disco de vinil girando, retrospectiva semanal, mensal e
   anual das mais ouvidas, letra sincronizada estilo karaokê e
   favoritos do YouTube tocando no player oficial. Mesma senha do
   painel Nous. Em casa abre pelo endereço de casa; de fora, pelo
