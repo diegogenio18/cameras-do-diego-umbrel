@@ -1,0 +1,27 @@
+manifestVersion: 1
+id: diego-nous
+category: networking
+name: Nous
+version: "1.1.0"
+tagline: "Central da casa: câmeras, rede, projetor, alarme, Lírio e Umbrel num lugar só"
+icon: "http://10.0.0.81:27021/icon.png"
+description: >-
+  Painel do Nous no Umbrel, com a skin escolhida pelo Diego como ícone.
+  Mostra câmeras e últimos alertas, aparelhos na rede com registrar,
+  bloquear e desbloquear, Pi-hole, projetor, alarme, Fala Nous, arquivos
+  e o estado do Umbrel, com comandos por botões e bot no Telegram.
+  Também hospeda o serviço do Lírio, o app de música. Acesso de casa
+  primeiro; de fora, pelo endereço fixo do Tailscale Funnel, sempre com
+  senha. Os dados e a senha ficam em ~/nous-app no Umbrel e não são
+  apagados ao atualizar ou reinstalar pela loja.
+developer: Diego
+website: ""
+submitter: Diego
+submission: ""
+repo: ""
+support: ""
+port: 27021
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""

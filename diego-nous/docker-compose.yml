@@ -1,0 +1,19 @@
+version: "2.2"
+services:
+  app_proxy:
+    environment:
+      APP_HOST: diego-nous_web_1
+      APP_PORT: 27021
+      PROXY_AUTH_ADD: "false"
+  web:
+    image: python:3.12-slim
+    restart: on-failure
+    network_mode: host
+    environment:
+      TZ: America/Sao_Paulo
+      NOUS_PORT: "27021"
+    volumes:
+      - /home/umbrel/nous-app:/app
+      - /home/umbrel:/host-home
+    command: python3 /app/supervisor.py
+    mem_limit: 512m
