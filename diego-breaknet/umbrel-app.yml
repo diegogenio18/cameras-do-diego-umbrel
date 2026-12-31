@@ -1,0 +1,31 @@
+manifestVersion: 1
+id: diego-breaknet
+category: networking
+name: BreakNet
+version: "1.0.0"
+tagline: "Aparelhos da rede: bloquear e desbloquear, horários, visita e histórico"
+icon: "https://umbrel-4.tail4a8532.ts.net/breaknet-icon.png"
+description: >-
+  Lista os aparelhos da rede de casa e permite bloquear e desbloquear
+  cada um, sempre com confirmação antes de aplicar. O bloqueio corta
+  o DNS pelo Pi-hole e o acesso ao painel, e gera alerta — sem acesso
+  ao roteador, ele não expulsa o aparelho do Wi-Fi, então a conexão
+  sem fio continua aparecendo como conectada. Também tem horários de
+  bloqueio, modo visita com tempo definido e histórico do que foi
+  bloqueado e desbloqueado. Acesso de casa primeiro; de fora, pelo
+  endereço fixo do Tailscale Funnel, com login do painel.
+developer: Diego
+website: ""
+submitter: Diego
+submission: ""
+repo: ""
+support: ""
+port: 27024
+gallery: []
+path: "https://umbrel-4.tail4a8532.ts.net/breaknet/"
+releaseNotes: >-
+  Primeira versão: lista de aparelhos, bloquear e desbloquear com
+  confirmação via DNS do Pi-hole, painel e alerta, horários, modo
+  visita e histórico. Sem roteador, não expulsa do Wi-Fi.
+defaultUsername: ""
+defaultPassword: ""
