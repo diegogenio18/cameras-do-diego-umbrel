@@ -2,9 +2,9 @@ manifestVersion: 1
 id: diego-muse
 category: networking
 name: Muse
-version: "1.0.0"
+version: "1.1.0"
 tagline: "Navegador leve só para o Muse: abre o muse.ai direto da tela do Umbrel"
-icon: "http://10.0.0.81:27023/icon.png"
+icon: "https://umbrel-4.tail4a8532.ts.net/muse/icon.png"
 description: >-
   Atalho leve na tela inicial do Umbrel que abre o muse.ai direto,
   sem barra de endereço para digitar. O login fica salvo no navegador
@@ -20,6 +20,10 @@ repo: ""
 support: ""
 port: 27023
 gallery: []
-path: ""
+path: "https://umbrel-4.tail4a8532.ts.net/muse/"
+releaseNotes: >-
+  O ícone agora abre certo também de fora, pelo Funnel
+  (umbrel-4.tail4a8532.ts.net/muse), e a imagem do ícone carrega
+  fora de casa também. Em casa continua abrindo o muse.ai direto.
 defaultUsername: ""
 defaultPassword: ""
