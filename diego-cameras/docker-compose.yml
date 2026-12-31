@@ -13,7 +13,7 @@ services:
       # a tela de login do Umbrel e não conseguiria entrar).
       PROXY_AUTH_ADD: "false"
   web:
-    # latest de propósito (v1.7.0): o workflow publica :latest a cada
+    # latest de propósito (v1.7.1): o workflow publica :latest a cada
     # push; a tag numerada no workflow exige permissão que a conexão
     # GitHub não tem. A versão que vale é a do manifesto/painel.
     image: ghcr.io/diegogenio18/cameras-do-diego:latest

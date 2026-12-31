@@ -2,7 +2,7 @@ manifestVersion: 1
 id: diego-cameras
 category: networking
 name: Cam D
-version: "1.7.0"
+version: "1.7.1"
 tagline: "Suas câmeras Yoosee: alertas de pessoa, carro e animal, gravações e Google Drive"
 icon: "https://raw.githubusercontent.com/diegogenio18/cameras-do-diego-umbrel/main/diego-cameras/icon.png"
 description: >-
@@ -12,7 +12,7 @@ description: >-
   o limite de espaço e envia os alertas ao Google Drive pelo rclone.
   Todas as opções são ajustáveis no painel, em português.
 releaseNotes: >-
-  v1.7.0: zona de alerta por câmera (desenhe a área na foto; só alerta
+  v1.7.1: zona de alerta por câmera (desenhe a área na foto; só alerta
   se qualquer parte da pessoa, carro ou animal tocar a zona),
   monitoramentos com liga/desliga (seguir pessoa entre câmeras,
   câmera tampada/virada, resumo do dia com vídeo curto, só pessoa

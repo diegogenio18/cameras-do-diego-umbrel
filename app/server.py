@@ -97,7 +97,7 @@ from zoneinfo import ZoneInfo
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8765"))
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -3089,7 +3089,7 @@ PWA_MANIFEST = {
 }
 
 SERVICE_WORKER_JS = r"""
-const CACHE = 'cameras-shell-v1.7.0';
+const CACHE = 'cameras-shell-v1.7.1';
 const SHELL = ['/', '/manifest.webmanifest', '/icons/icon-192.png',
                '/icons/icon-512.png', '/icons/icon-maskable-512.png'];
 self.addEventListener('install', e => {
@@ -3912,12 +3912,12 @@ nav{display:flex;gap:6px;flex-wrap:wrap;padding:10px 12px;background:var(--card)
 nav button{border:0;border-radius:999px;padding:8px 14px;background:#eee;cursor:pointer;font-size:15px}
 nav button.on{background:var(--red);color:#fff}
 main{padding:14px;max-width:1400px;margin:auto}
-@media(min-width:1100px){.grid{grid-template-columns:repeat(auto-fill,minmax(340px,1fr))}}
+#camGrid{display:flex;flex-direction:column;gap:16px;max-width:760px;margin:0 auto;width:100%}
 header{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 header .hbtns button{border:1px solid #ffcdd2;background:transparent;color:#fff;border-radius:999px;padding:7px 13px;cursor:pointer;font-size:14px;margin-left:6px}
 #toast{position:fixed;right:14px;bottom:14px;background:var(--dark);color:#fff;border-radius:12px;padding:13px 16px;max-width:min(92vw,380px);display:none;z-index:20;box-shadow:0 6px 24px rgba(0,0,0,.35);cursor:pointer}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:10px 0}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.grid{display:flex;flex-direction:column;gap:16px}.camcard{padding:0!important;overflow:hidden;border-radius:18px}.camhead{display:flex;align-items:center;gap:8px;padding:14px 16px}.camhead h3{margin:0;font-size:20px;flex:1}.camhead button{border:0;background:transparent;font-size:22px;cursor:pointer;color:var(--dark)}.camview{position:relative;background:#111;line-height:0}.camview img.snap{border-radius:0;aspect-ratio:16/10}.playbig{position:absolute;inset:0;margin:auto;width:84px;height:84px;border-radius:50%;border:0;background:rgba(255,255,255,.95);color:#1565c0;font-size:38px;cursor:pointer;box-shadow:0 4px 18px rgba(0,0,0,.35)}.camactions{display:grid;grid-template-columns:repeat(4,1fr);padding:10px 6px;text-align:center}.camactions button{border:0;background:transparent;color:var(--dark);cursor:pointer;font-size:14px}.camactions span{display:block;font-size:24px;margin-bottom:4px}.cambody{padding:0 14px 14px}
 .banner{background:var(--warn);border-radius:12px;padding:12px;margin:10px 0}
 button.act{background:var(--teal);color:#fff;border:0;border-radius:999px;padding:10px 14px;cursor:pointer;margin:4px 4px 4px 0}
 button.alt{background:var(--dark)}button.danger{background:var(--red)}
@@ -4137,6 +4137,7 @@ async function cycleDark(){
   applyDark();
 }
 setInterval(applyDark,60000);
+async function shareCam(id){const c=cameras.find(x=>x.id===id);const t='Câmera '+(c?c.name:id);if(navigator.share){try{await navigator.share({title:t,text:t,url:location.href})}catch(e){}}else{try{await navigator.clipboard.writeText(location.href);alert('Link copiado')}catch(e){alert(location.href)}}}
 function camStatus(c){
   if(!c.configured)return['none','não cadastrada'];
   if(camState[c.id]&&camState[c.id].tamper)return['tamper','tampada/virada?'];
@@ -4158,8 +4159,10 @@ function switchRow(label,id,checked){
 function renderCameras(){
   $('camGrid').innerHTML=cameras.map(c=>{const st=camStatus(c);return `
   <div class="card camcard ${st[0]}">
-    <h3><span class="dot ${st[0]}"></span>📹 ${esc(c.name)} <small>(${st[1]})</small></h3>
-    <img class="snap" id="snap-${c.id}" alt="" ${c.configured?`src="/api/cameras/${c.id}/snapshot.jpg?t=${Date.now()}" onerror="this.style.display='none'"`:''}>
+    <div class="camhead"><span>📶</span><h3>${esc(c.name)} ${st[0]==='off'?'⛔':''}</h3><small>${st[1]}</small><button title="Compartilhar" onclick="shareCam(${c.id})">↗</button><button title="Ajustes" onclick="document.getElementById('edit-${c.id}').open=true;document.getElementById('edit-${c.id}').scrollIntoView({behavior:'smooth'})">⚙️</button></div>
+    <div class="camview"><img class="snap" id="snap-${c.id}" alt="" ${c.configured?`src="/api/cameras/${c.id}/snapshot.jpg?t=${Date.now()}" onerror="this.style.display='none'"`:''}><button class="playbig" title="Ao vivo" onclick="openLive(${c.id})">▶</button></div>
+    <div class="camactions"><button onclick="tab('eventos')"><span>🔔</span>Alertas</button><button onclick="tab('drive')"><span>☁️</span>Nuvem</button><button onclick="document.getElementById('zone-${c.id}').open=true;document.getElementById('zone-${c.id}').scrollIntoView({behavior:'smooth'})"><span>🤖</span>Recursos IA</button><button onclick="tab('gravacoes')"><span>🎞️</span>Reprodução</button></div>
+    <div class="cambody">
     <p><small>${c.configured?'Cadastrada':'Ainda não cadastrada'} •
     Alerta ${c.alert?'ligado':'desligado'} • Detecta: ${[c.detect_person?'pessoa':null,c.detect_vehicle?'carro':null,c.detect_animal?'animal':null].filter(Boolean).join(', ')||'nada'} • Grava evento ${c.rec_event?'sim':'não'} • 24h ${c.rec24?'ligado':'desligado'}${c.host?' • IP '+esc(c.host):''}</small></p>
     ${c.ip_notice?`<div class="banner">🔎 ${esc(c.ip_notice)}</div>`:''}
@@ -4169,7 +4172,7 @@ function renderCameras(){
       <button class="act alt" onclick="testSnap(${c.id})">Testar foto</button>
       ${c.configured?`<button class="act alt" onclick="rediscoverNow(${c.id})">Procurar câmera agora</button>`:''}
     </div>
-    <details class="fold" ontoggle="if(this.open)initZone(${c.id})"><summary>🎯 Zona de alerta ${c.zone_enabled?'(ligada)':'(desligada)'}</summary>
+    <details class="fold" id="zone-${c.id}" ontoggle="if(this.open)initZone(${c.id})"><summary>🎯 Zona de alerta ${c.zone_enabled?'(ligada)':'(desligada)'}</summary>
       <p><small>Toque na foto para marcar os cantos da área (3 ou mais pontos). Com a zona ligada, só alerta se <b>qualquer parte</b> da pessoa, carro ou animal tocar a área. Sem zona ou desligada, alerta como antes.</small></p>
       <div class="zonewrap"><img id="zoneimg-${c.id}" alt="" ${c.configured?`src="/api/cameras/${c.id}/snapshot.jpg?t=${Date.now()}"`:''}><canvas id="zonecv-${c.id}"></canvas></div>
       ${switchRow('Zona de alerta ligada','zoneon-'+c.id,c.zone_enabled)}
@@ -4191,7 +4194,7 @@ function renderCameras(){
       <p><button class="act" onclick="saveMonitoring(${c.id})">Salvar monitoramento</button></p>
       <p id="monmsg-${c.id}"></p>
     </details>
-    <details class="fold"><summary><b>Editar câmera e opções</b></summary>
+    <details class="fold" id="edit-${c.id}"><summary><b>Editar câmera e opções</b></summary>
       <label>Nome do local</label><input id="name-${c.id}" value="${esc(c.name)}">
       <label>IP da câmera (só o número, ex.: 192.168.0.25)</label><input id="host-${c.id}" value="${esc(c.host)}" placeholder="192.168.0.25">
       <label>Porta</label><input id="port-${c.id}" type="number" value="${c.port}">
@@ -4243,6 +4246,7 @@ function renderCameras(){
       <p><button class="act" onclick="saveCamera(${c.id})">Salvar câmera</button></p>
       <p id="msg-${c.id}"></p>
     </details>
+    </div>
   </div>`;}).join('');
   renderMap();
 }
