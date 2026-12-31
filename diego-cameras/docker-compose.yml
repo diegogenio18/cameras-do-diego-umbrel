@@ -13,7 +13,10 @@ services:
       # a tela de login do Umbrel e não conseguiria entrar).
       PROXY_AUTH_ADD: "false"
   web:
-    image: ghcr.io/diegogenio18/cameras-do-diego:1.6.1
+    # latest de propósito (v1.7.0): o workflow publica :latest a cada
+    # push; a tag numerada no workflow exige permissão que a conexão
+    # GitHub não tem. A versão que vale é a do manifesto/painel.
+    image: ghcr.io/diegogenio18/cameras-do-diego:latest
     restart: on-failure
     stop_grace_period: 1m
     environment:

@@ -2,7 +2,7 @@ manifestVersion: 1
 id: diego-cameras
 category: networking
 name: Cam D
-version: "1.6.1"
+version: "1.7.0"
 tagline: "Suas câmeras Yoosee: alertas de pessoa, carro e animal, gravações e Google Drive"
 icon: "https://raw.githubusercontent.com/diegogenio18/cameras-do-diego-umbrel/main/diego-cameras/icon.png"
 description: >-
@@ -12,6 +12,16 @@ description: >-
   o limite de espaço e envia os alertas ao Google Drive pelo rclone.
   Todas as opções são ajustáveis no painel, em português.
 releaseNotes: >-
+  v1.7.0: zona de alerta por câmera (desenhe a área na foto; só alerta
+  se qualquer parte da pessoa, carro ou animal tocar a zona),
+  monitoramentos com liga/desliga (seguir pessoa entre câmeras,
+  câmera tampada/virada, resumo do dia com vídeo curto, só pessoa
+  desconhecida sem reconhecimento facial, horário de vigia por
+  câmera, foto antes/depois, gravar clipe só na zona, pessoa parada
+  muito tempo) e painel recolhido estilo Lírio (estado por cor, foto
+  grande, botões redondos, tema escuro automático à noite, linha do
+  tempo e mapa da casa). Câmeras, senha, gravações, Drive e detecções
+  mantidos; desligar não apaga a configuração.
   v1.6.1: hora certa e nome da câmera no alerta. O contêiner rodava em
   UTC, então nomes de arquivo, horários exibidos e pastas do Drive
   saíam 3 horas na frente. Agora tudo usa o fuso configurado no painel

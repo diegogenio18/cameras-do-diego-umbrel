@@ -1,11 +1,24 @@
 #!/usr/bin/env python3
-"""Câmeras do Diego — app completo para o Umbrel (v1.6.1).
+"""Cam D — app completo para o Umbrel (v1.7.0).
 
 Recebe as 5 câmeras Yoosee via RTSP (Conexão NVR), detecta pessoa, carro e
 animal de forma leve (movimento acorda a análise; SSD MobileNet v1 COCO no
 OpenCV DNN confirma, com HOG de reserva só para pessoa), grava eventos e/ou
 24 horas com ffmpeg sem recodificar, controla cota de espaço e envia clipes
 ao Google Drive via rclone quando configurado pelo próprio Diego.
+
+v1.7.0: zona de alerta por câmera (polígono desenhado na foto, pontos
+0-1; alerta só se qualquer parte da caixa detectada tocar a zona),
+monitoramentos 9-16 com liga/desliga global e/ou por câmera (seguir
+pessoa entre câmeras, câmera tampada/virada, resumo do dia com vídeo
+curto sob demanda, só pessoa desconhecida sem reconhecimento facial,
+horário de vigia por câmera, foto antes/depois, gravar clipe só na
+zona, pessoa parada muito tempo) e painel recolhido estilo Lírio
+(grade com estado por cor, foto grande, botões redondos, tema escuro
+automático à noite, linha do tempo, mapa da casa com posições
+editáveis). Migração só aditiva: câmeras, senha, gravações, Drive e
+detecções existentes preservados; tudo novo desligado ou no padrão
+sensato descrito em cada opção, desligar não apaga a configuração.
 
 v1.6.1: hora certa e nome da câmera no alerta. O contêiner roda em UTC,
 então nomes de arquivo, horários exibidos e pastas do Drive saíam 3 horas
@@ -84,7 +97,7 @@ from zoneinfo import ZoneInfo
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.7.0"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8765"))
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -179,7 +192,19 @@ def init_db():
             detect_confidence REAL NOT NULL DEFAULT 0.5,
             device_id TEXT NOT NULL DEFAULT '',
             ip_updated_at TEXT NOT NULL DEFAULT '',
-            ip_notice TEXT NOT NULL DEFAULT ''
+            ip_notice TEXT NOT NULL DEFAULT '',
+            zone_enabled INTEGER NOT NULL DEFAULT 0,
+            zone_points TEXT NOT NULL DEFAULT '',
+            watch_enabled INTEGER NOT NULL DEFAULT 0,
+            watch_start TEXT NOT NULL DEFAULT '22:00',
+            watch_end TEXT NOT NULL DEFAULT '06:00',
+            mon_tamper INTEGER NOT NULL DEFAULT 1,
+            mon_loiter INTEGER NOT NULL DEFAULT 0,
+            mon_loiter_seconds INTEGER NOT NULL DEFAULT 120,
+            mon_before_after INTEGER NOT NULL DEFAULT 1,
+            mon_record_zone_only INTEGER NOT NULL DEFAULT 0,
+            map_x REAL NOT NULL DEFAULT -1,
+            map_y REAL NOT NULL DEFAULT -1
         );
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS events(
@@ -194,7 +219,11 @@ def init_db():
             kind TEXT NOT NULL DEFAULT 'pessoa',
             label TEXT NOT NULL DEFAULT 'Pessoa',
             confidence REAL NOT NULL DEFAULT 0,
-            box TEXT NOT NULL DEFAULT ''
+            box TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            related TEXT NOT NULL DEFAULT '',
+            snapshot_before TEXT NOT NULL DEFAULT '',
+            snapshot_after TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS recordings_meta(
             path TEXT PRIMARY KEY,
@@ -219,12 +248,32 @@ def init_db():
                 ("detect_confidence", "REAL NOT NULL DEFAULT 0.5")):
             if column not in existing:
                 c.execute("ALTER TABLE cameras ADD COLUMN %s %s" % (column, ddl))
+        # Migração v1.7.0 (aditiva): zona, vigia, monitoramento e mapa.
+        for column, ddl in (
+                ("zone_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("zone_points", "TEXT NOT NULL DEFAULT ''"),
+                ("watch_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("watch_start", "TEXT NOT NULL DEFAULT '22:00'"),
+                ("watch_end", "TEXT NOT NULL DEFAULT '06:00'"),
+                ("mon_tamper", "INTEGER NOT NULL DEFAULT 1"),
+                ("mon_loiter", "INTEGER NOT NULL DEFAULT 0"),
+                ("mon_loiter_seconds", "INTEGER NOT NULL DEFAULT 120"),
+                ("mon_before_after", "INTEGER NOT NULL DEFAULT 1"),
+                ("mon_record_zone_only", "INTEGER NOT NULL DEFAULT 0"),
+                ("map_x", "REAL NOT NULL DEFAULT -1"),
+                ("map_y", "REAL NOT NULL DEFAULT -1")):
+            if column not in existing:
+                c.execute("ALTER TABLE cameras ADD COLUMN %s %s" % (column, ddl))
         existing_events = {r[1] for r in c.execute("PRAGMA table_info(events)")}
         for column, ddl in (
                 ("kind", "TEXT NOT NULL DEFAULT 'pessoa'"),
                 ("label", "TEXT NOT NULL DEFAULT 'Pessoa'"),
                 ("confidence", "REAL NOT NULL DEFAULT 0"),
-                ("box", "TEXT NOT NULL DEFAULT ''")):
+                ("box", "TEXT NOT NULL DEFAULT ''"),
+                ("note", "TEXT NOT NULL DEFAULT ''"),
+                ("related", "TEXT NOT NULL DEFAULT ''"),
+                ("snapshot_before", "TEXT NOT NULL DEFAULT ''"),
+                ("snapshot_after", "TEXT NOT NULL DEFAULT ''")):
             if column not in existing_events:
                 c.execute("ALTER TABLE events ADD COLUMN %s %s" % (column, ddl))
         # Padrão seguro: testar 1 câmera antes de expandir para as 5.
@@ -327,6 +376,17 @@ DEFAULT_SETTINGS = {
     "rediscover_interval_minutes": 10,
     "timezone": "America/Sao_Paulo",  # fuso de nomes/horários (editável)
     "alert_name_camera": True,        # nome da câmera no vídeo/foto de alerta
+    # v1.7.0 monitoramento (global; por câmera onde faz sentido).
+    # Desligar não apaga a configuração guardada.
+    "mon_follow_person": True,        # 9: seguir pessoa entre câmeras
+    "mon_follow_window_seconds": 300, # janela de correlação (5 min)
+    "mon_tamper": True,               # 10: câmera tampada/virada
+    "mon_daily_summary": True,        # 11: resumo do dia (+ vídeo curto)
+    "mon_unknown_only": False,        # 12: só pessoa desconhecida (sem
+                                      # reconhecimento facial: toda pessoa
+                                      # é tratada como desconhecida)
+    "mon_before_after": True,         # 14: foto antes/depois do alerta
+    "dark_mode": "auto",              # auto (noite) | on | off
 }
 
 def get_settings():
@@ -347,10 +407,22 @@ def get_settings():
     except ValueError:
         out["timezone"] = DEFAULT_TIMEZONE
     out["alert_name_camera"] = bool(out.get("alert_name_camera", True))
+    for k in ("mon_follow_person", "mon_tamper", "mon_daily_summary",
+              "mon_unknown_only", "mon_before_after"):
+        out[k] = bool(out.get(k, DEFAULT_SETTINGS[k]))
+    try:
+        out["mon_follow_window_seconds"] = max(
+            30, min(3600, int(out.get("mon_follow_window_seconds", 300))))
+    except (TypeError, ValueError):
+        out["mon_follow_window_seconds"] = 300
+    if out.get("dark_mode") not in ("auto", "on", "off"):
+        out["dark_mode"] = "auto"
     return out
 
 def save_settings(data):
     data = dict(data or {})
+    if "dark_mode" in data and data["dark_mode"] not in ("auto", "on", "off"):
+        raise ValueError("Tema escuro inválido: use auto, on ou off.")
     if "timezone" in data:
         # Levanta ValueError com mensagem em português; a rota devolve
         # 400 e nada é salvo (o fuso anterior continua valendo).
@@ -471,7 +543,7 @@ def alert_base_name(cam, when, kind, settings=None):
     horário de parede já local (compatível com chamadas antigas)."""
     if when.tzinfo is not None:
         when = to_local(when, settings).replace(tzinfo=None)
-    suffix = kind if kind in ("pessoa", "carro", "animal") else "pessoa"
+    suffix = kind if kind in ("pessoa", "carro", "animal", "camera") else "pessoa"
     stamp = when.strftime("%Y-%m-%d_%H-%M-%S")
     include = True
     if settings is not None:
@@ -484,7 +556,7 @@ def alert_base_name(cam, when, kind, settings=None):
 _MEDIA_NAME_RE = re.compile(
     r"^(?:(?P<camera>[a-z0-9][a-z0-9-]*)_)?"
     r"(?P<stamp>\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})"
-    r"(?:-(?P<kind>pessoa|carro|animal))?"
+    r"(?:-(?P<kind>pessoa|carro|animal|camera))?"
     r"(?:-(?P<seq>\d+))?\.(?P<ext>mp4|jpg)$")
 
 def parse_media_filename(name):
@@ -536,6 +608,30 @@ def public_camera(cam):
                                        float(out.get("detect_confidence", 0.5))))
     except (TypeError, ValueError):
         out["detect_confidence"] = 0.5
+    # v1.7.0 (APK v3.9 consome estes campos; ver /api/monitoring)
+    out["zone_enabled"] = bool(out.get("zone_enabled", 0))
+    try:
+        pts = json.loads(out.get("zone_points") or "[]")
+        out["zone_points"] = pts if isinstance(pts, list) else []
+    except Exception:
+        out["zone_points"] = []
+    out["watch_enabled"] = bool(out.get("watch_enabled", 0))
+    out["watch_start"] = out.get("watch_start") or "22:00"
+    out["watch_end"] = out.get("watch_end") or "06:00"
+    out["mon_tamper"] = bool(out.get("mon_tamper", 1))
+    out["mon_loiter"] = bool(out.get("mon_loiter", 0))
+    try:
+        out["mon_loiter_seconds"] = max(
+            15, min(3600, int(out.get("mon_loiter_seconds", 120))))
+    except (TypeError, ValueError):
+        out["mon_loiter_seconds"] = 120
+    out["mon_before_after"] = bool(out.get("mon_before_after", 1))
+    out["mon_record_zone_only"] = bool(out.get("mon_record_zone_only", 0))
+    for k in ("map_x", "map_y"):
+        try:
+            out[k] = float(out.get(k, -1))
+        except (TypeError, ValueError):
+            out[k] = -1.0
     return out
 
 # --------------------------------------------------------------------------
@@ -678,6 +774,260 @@ def estimate(cameras, settings):
         "days_fit": round(limit / total, 1) if total > 0 else None,
         "warning": bool(total > 0 and limit / total < 1),
     }
+
+
+# --------------------------------------------------------------------------
+# v1.7.0: zona de alerta, vigia e monitoramento (funções puras testáveis)
+# --------------------------------------------------------------------------
+def validate_zone_points(points):
+    """Valida/normaliza o polígono da zona: lista de 3 a 20 pontos
+    [x, y] com x/y em 0-1 (fração da imagem). Devolve a lista limpa
+    (arredondada em 4 casas) ou levanta ValueError em português.
+    Lista vazia = sem zona (válido, volta [])."""
+    if points is None or points == [] or points == "":
+        return []
+    if not isinstance(points, list):
+        raise ValueError("Zona inválida: envie a lista de pontos [[x,y],...].")
+    if not 3 <= len(points) <= 20:
+        raise ValueError("Zona precisa de 3 a 20 pontos (toque na foto "
+                         "para marcar os cantos da área).")
+    out = []
+    for p in points:
+        try:
+            x, y = float(p[0]), float(p[1])
+        except (TypeError, ValueError, IndexError):
+            raise ValueError("Ponto da zona inválido: %r (use [x, y] "
+                             "entre 0 e 1)." % (p,))
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            raise ValueError("Ponto da zona fora da imagem: [%.3f, %.3f] "
+                             "(x e y vão de 0 a 1)." % (x, y))
+        out.append([round(x, 4), round(y, 4)])
+    return out
+
+def parse_zone_points(cam):
+    """Pontos guardados da câmera (lista) ou [] se não houver/for inválido."""
+    raw = (cam or {}).get("zone_points")
+    if isinstance(raw, list):
+        pts = raw
+    else:
+        try:
+            pts = json.loads(raw or "[]")
+        except Exception:
+            return []
+    try:
+        return validate_zone_points(pts)
+    except ValueError:
+        return []
+
+def point_in_polygon(x, y, points):
+    """Ray casting; ponto na borda conta como dentro (aproximação fina)."""
+    inside = False
+    n = len(points)
+    for i in range(n):
+        x1, y1 = points[i]
+        x2, y2 = points[(i + 1) % n]
+        if ((y1 > y) != (y2 > y)):
+            x_hit = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+            if x < x_hit:
+                inside = not inside
+    return inside
+
+def _orient(ax, ay, bx, by, cx, cy):
+    v = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    return 0 if abs(v) < 1e-12 else (1 if v > 0 else -1)
+
+def _on_segment(ax, ay, bx, by, cx, cy):
+    return (min(ax, cx) - 1e-12 <= bx <= max(ax, cx) + 1e-12
+            and min(ay, cy) - 1e-12 <= by <= max(ay, cy) + 1e-12)
+
+def segments_intersect(a, b, c, d):
+    o1, o2 = _orient(*a, *b, *c), _orient(*a, *b, *d)
+    o3, o4 = _orient(*c, *d, *a), _orient(*c, *d, *b)
+    if o1 != o2 and o3 != o4:
+        return True
+    return ((o1 == 0 and _on_segment(*a, *c, *b))
+            or (o2 == 0 and _on_segment(*a, *d, *b))
+            or (o3 == 0 and _on_segment(*c, *a, *d))
+            or (o4 == 0 and _on_segment(*c, *b, *d)))
+
+def box_intersects_zone(box, points):
+    """True se QUALQUER parte da caixa [x,y,w,h] tocar o polígono:
+    canto da caixa dentro, ponto da zona dentro da caixa ou borda
+    cruzando borda (só parte do corpo na zona já conta)."""
+    if not box or len(box) != 4 or len(points) < 3:
+        return False
+    x, y, w, h = [float(v) for v in box]
+    corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+    if any(point_in_polygon(cx, cy, points) for cx, cy in corners):
+        return True
+    if any(x <= px <= x + w and y <= py <= y + h for px, py in points):
+        return True
+    box_edges = list(zip(corners, corners[1:] + corners[:1]))
+    zone_edges = list(zip(points, points[1:] + points[:1]))
+    return any(segments_intersect(a, b, c, d)
+               for a, b in box_edges for c, d in zone_edges)
+
+def detection_in_zone(detection, cam):
+    """Sem zona ou zona desligada = comportamento atual (passa tudo).
+    Com zona ligada, só passa detecção cuja caixa toca a zona."""
+    if not (cam or {}).get("zone_enabled"):
+        return True
+    points = parse_zone_points(cam)
+    if len(points) < 3:
+        return True
+    return box_intersects_zone((detection or {}).get("box"), points)
+
+def validate_watch_time(value, field="horário"):
+    text = str(value or "").strip()
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise ValueError("%s inválido: %r (use HH:MM, ex.: 22:00)."
+                         % (field, value))
+    return "%02d:%02d" % (int(m.group(1)), int(m.group(2)))
+
+def watch_active(cam, now=None):
+    """Horário de vigia (13): desligado = sempre ativo (atual). Ligado,
+    só alerta entre watch_start e watch_end (pode atravessar a
+    meia-noite, ex.: 22:00-06:00)."""
+    if not (cam or {}).get("watch_enabled"):
+        return True
+    return schedule_active("%s-%s" % (cam.get("watch_start") or "22:00",
+                                      cam.get("watch_end") or "06:00"), now)
+
+def tamper_suspect(mean, std):
+    """Câmera tampada/virada (10): quadro quase preto (média muito
+    baixa) ou sem variação nenhuma (desvio quase zero, ex.: lente
+    coberta/parede lisa). Limiares conservadores p/ não acusar noite
+    normal com infravermelho; quem decide é a persistência no laço."""
+    return mean < 8.0 or std < 2.5
+
+def correlate_follow(rows, cam_id, when_ts, window_seconds):
+    """Seguir pessoa entre câmeras (9): de `rows` (eventos de pessoa
+    com id/camera_id/camera/created_ts), devolve os de OUTRAS câmeras
+    dentro da janela antes de when_ts, mais recente primeiro."""
+    out = []
+    for r in rows or []:
+        if int(r.get("camera_id") or 0) == int(cam_id):
+            continue
+        delta = when_ts - float(r.get("created_ts") or 0)
+        if 0 <= delta <= window_seconds:
+            out.append({"id": r.get("id"),
+                        "camera_id": int(r["camera_id"]),
+                        "camera": r.get("camera") or "?",
+                        "created_at": r.get("created_at") or "",
+                        "seconds_before": int(delta)})
+    out.sort(key=lambda r: r["seconds_before"])
+    return out[:10]
+
+def build_daily_summary(rows, date_str):
+    """Resumo do dia (11) a partir dos eventos já filtrados do dia
+    (dicts com kind/camera/created_at local). Puro, p/ teste."""
+    by_kind, by_camera = {}, {}
+    for r in rows:
+        by_kind[r.get("kind") or "pessoa"] = \
+            by_kind.get(r.get("kind") or "pessoa", 0) + 1
+        by_camera[r.get("camera") or "?"] = \
+            by_camera.get(r.get("camera") or "?", 0) + 1
+    return {"date": date_str, "total": len(rows), "by_kind": by_kind,
+            "by_camera": by_camera,
+            "first": rows[0]["created_at"] if rows else None,
+            "last": rows[-1]["created_at"] if rows else None,
+            "events": rows}
+
+# Estado vivo p/ grade do painel/APK (tampada etc.); só memória.
+_cam_state = {}
+_summary_video_state = {"running": False, "path": "", "error": ""}
+
+def daily_summary(date_str=None):
+    """Eventos do dia (fuso configurado) + contagens. None = hoje."""
+    settings = get_settings()
+    if not date_str:
+        date_str = now_local(settings).strftime("%Y-%m-%d")
+    names = {c["id"]: c["name"] for c in get_cameras()}
+    with db() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM events ORDER BY id ASC")]
+    day = []
+    for r in rows:
+        try:
+            local = to_local(datetime.fromisoformat(r["created_at"]),
+                             settings)
+        except (TypeError, ValueError):
+            continue
+        if local.strftime("%Y-%m-%d") != date_str:
+            continue
+        day.append({"id": r["id"], "camera_id": r["camera_id"],
+                    "camera": names.get(r["camera_id"], "?"),
+                    "kind": r.get("kind") or "pessoa",
+                    "label": r.get("label") or "Pessoa",
+                    "created_at": local.replace(tzinfo=None).isoformat(
+                        timespec="seconds"),
+                    "snapshot": r.get("snapshot") or "",
+                    "clip": r.get("clip") or "",
+                    "note": r.get("note") or ""})
+    out = build_daily_summary(day, date_str)
+    out["enabled"] = bool(settings.get("mon_daily_summary", True))
+    out["video"] = dict(_summary_video_state)
+    video_rel = "events/resumo-%s.mp4" % date_str
+    if os.path.isfile(os.path.join(DATA_DIR, video_rel)):
+        out["video"]["path"] = video_rel
+    return out
+
+def build_summary_video(date_str=None):
+    """Vídeo curto do dia (11): slideshow das fotos dos alertas
+    (1 s cada, máx. 60, 640x360). Sob demanda, um por vez, p/ não
+    pesar no i3-2100; roda em thread e o estado vai no resumo."""
+    if _summary_video_state["running"]:
+        return {"ok": False, "message": "Já estou montando o vídeo do dia."}
+    summary = daily_summary(date_str)
+    photos = [e["snapshot"] for e in summary["events"] if e["snapshot"]]
+    photos = [p for p in photos
+              if os.path.isfile(os.path.join(DATA_DIR, p))][-60:]
+    if not photos:
+        return {"ok": False,
+                "message": "Nenhuma foto de alerta neste dia ainda."}
+    date_str = summary["date"]
+    out_rel = "events/resumo-%s.mp4" % date_str
+    _summary_video_state.update(running=True, path="", error="")
+    def run():
+        list_path = os.path.join(DATA_DIR, "events",
+                                 ".resumo-%s.txt" % date_str)
+        try:
+            with open(list_path, "w") as f:
+                for p in photos:
+                    f.write("file '%s'\nduration 1\n"
+                            % os.path.join(DATA_DIR, p).replace("'", "'\\''"))
+                f.write("file '%s'\n"
+                        % os.path.join(DATA_DIR, photos[-1]).replace(
+                            "'", "'\\''"))
+            cmd = [FFMPEG, "-hide_banner", "-loglevel", "error",
+                   "-nostdin", "-y", "-f", "concat", "-safe", "0",
+                   "-i", list_path, "-vf",
+                   "scale=640:360:force_original_aspect_ratio=decrease,"
+                   "pad=640:360:(ow-iw)/2:(oh-ih)/2,fps=10,format=yuv420p",
+                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                   "-movflags", "+faststart",
+                   os.path.join(DATA_DIR, out_rel)]
+            result = subprocess.run(cmd, timeout=300,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            ok = (result.returncode == 0
+                  and os.path.getsize(os.path.join(DATA_DIR, out_rel)) > 0)
+            _summary_video_state.update(
+                running=False, path=out_rel if ok else "",
+                error="" if ok else "ffmpeg não montou o vídeo")
+        except Exception as exc:
+            _summary_video_state.update(running=False, path="",
+                                        error=str(exc)[:200])
+        finally:
+            try:
+                os.remove(list_path)
+            except OSError:
+                pass
+    threading.Thread(target=run, daemon=True).start()
+    return {"ok": True, "message": "Montando o vídeo curto do dia "
+            "(%d fotos). Atualize o resumo em alguns segundos."
+            % len(photos)}
 
 # --------------------------------------------------------------------------
 # Processos ffmpeg por câmera (gravação 24h e buffer de eventos)
@@ -1070,15 +1420,24 @@ _KIND_COLORS = {"pessoa": (0, 180, 0), "carro": (255, 140, 0),
 _DRAW_LABEL = {"Ônibus": "Onibus", "Caminhão": "Caminhao",
                "Pássaro": "Passaro"}
 
-def annotate_snapshot(path, detection):
+def annotate_snapshot(path, detection, cam=None):
     """Desenha quadradinho + rótulo na foto do alerta (se houver caixa)."""
-    if not HAS_CV2 or not detection or not detection.get("box"):
+    if not HAS_CV2 or not detection:
         return False
+    if not detection.get("box"):
+        detection = dict(detection, box=[0.0, 0.0, 0.0, 0.0])
     try:
         img = cv2.imread(path)
         if img is None:
             return False
         h, w = img.shape[:2]
+        if cam and cam.get("zone_enabled"):
+            pts = parse_zone_points(cam)
+            if len(pts) >= 3:
+                poly = np.array([[int(px * w), int(py * h)]
+                                 for px, py in pts], dtype=np.int32)
+                cv2.polylines(img, [poly], True, (0, 215, 255),
+                              max(2, w // 320))
         x, y, bw, bh = detection["box"]
         x1, y1 = int(x * w), int(y * h)
         x2, y2 = int((x + bw) * w), int((y + bh) * h)
@@ -1723,8 +2082,38 @@ def register_event(cam, settings, detection=None):
     now = now_local(settings)
     detection = detection or {"kind": "pessoa", "label": "Pessoa",
                               "confidence": 0, "box": None}
-    kind = detection.get("kind") if detection.get("kind") in DETECTION_KINDS else "pessoa"
+    kind = detection.get("kind") if detection.get("kind") in (
+        DETECTION_KINDS + ("camera",)) else "pessoa"
     label = str(detection.get("label") or "Pessoa")
+    note = str(detection.get("note") or "")
+    # 12: só pessoa desconhecida — sem reconhecimento facial, toda
+    # pessoa é tratada como desconhecida (a UI deixa isso claro).
+    if kind == "pessoa" and settings.get("mon_unknown_only"):
+        label = "Pessoa desconhecida"
+        if not note:
+            note = ("Sem reconhecimento facial: toda pessoa é tratada "
+                    "como desconhecida.")
+    # 9: seguir pessoa entre câmeras (correlação por tempo).
+    related = []
+    if kind == "pessoa" and settings.get("mon_follow_person", True):
+        names = {c["id"]: c["name"] for c in get_cameras()}
+        with db() as c:
+            rows = [dict(r) for r in c.execute(
+                "SELECT id,camera_id,created_at FROM events "
+                "WHERE kind='pessoa' ORDER BY id DESC LIMIT 100")]
+        for r in rows:
+            r["camera"] = names.get(r["camera_id"], "?")
+            try:
+                r["created_ts"] = datetime.fromisoformat(
+                    r["created_at"]).timestamp()
+            except (TypeError, ValueError):
+                r["created_ts"] = 0
+        related = correlate_follow(
+            rows, cam_id, now.timestamp(),
+            int(settings.get("mon_follow_window_seconds", 300)))
+        if related and not note:
+            note = "Também vista em %s há %d s." % (
+                related[0]["camera"], related[0]["seconds_before"])
     try:
         confidence = min(1.0, max(0.0, float(detection.get("confidence") or 0)))
     except (TypeError, ValueError):
@@ -1739,19 +2128,57 @@ def register_event(cam, settings, detection=None):
     snap_path = unique_media_path(
         os.path.join(snap_dir, base_name + ".jpg"))
     if take_snapshot(cam, snap_path):
-        annotate_snapshot(snap_path, detection)
+        annotate_snapshot(snap_path, detection, cam)
         snap_rel = os.path.relpath(snap_path, DATA_DIR)
+    # 14: foto antes (quadro guardado pelo laço, se recente) e depois
+    # (nova foto ~3 s após o alerta, em segundo plano).
+    before_rel = ""
+    want_before_after = bool(settings.get("mon_before_after", True)
+                             and cam.get("mon_before_after", 1))
+    if want_before_after:
+        antes = os.path.join(snap_dir, "_antes.jpg")
+        try:
+            if (os.path.isfile(antes)
+                    and time.time() - os.path.getmtime(antes) < 60):
+                before_path = unique_media_path(
+                    os.path.join(snap_dir, base_name + "-antes.jpg"))
+                shutil.copyfile(antes, before_path)
+                before_rel = os.path.relpath(before_path, DATA_DIR)
+        except OSError:
+            before_rel = ""
     with _db_lock, db() as c:
         cur = c.execute(
             "INSERT INTO events(camera_id,created_at,snapshot,kind,label,"
-            "confidence,box) VALUES(?,?,?,?,?,?,?)",
+            "confidence,box,note,related,snapshot_before) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
             (cam_id, now.isoformat(timespec="seconds"), snap_rel, kind,
              label, confidence,
-             json.dumps(box) if box else ""))
+             json.dumps(box) if box else "", note,
+             json.dumps(related) if related else "", before_rel))
         event_id = cur.lastrowid
+    if want_before_after:
+        def depois():
+            time.sleep(3)
+            after_path = unique_media_path(
+                os.path.join(snap_dir, base_name + "-depois.jpg"))
+            if take_snapshot(cam, after_path):
+                with _db_lock, db() as c:
+                    c.execute("UPDATE events SET snapshot_after=? "
+                              "WHERE id=?",
+                              (os.path.relpath(after_path, DATA_DIR),
+                               event_id))
+        threading.Thread(target=depois, daemon=True).start()
     log("Câmera %d: %s detectado(a) (evento %d, confiança %.0f%%)"
         % (cam_id, label.lower(), event_id, confidence * 100))
-    if cam.get("rec_event"):
+    # 15: gravar só na zona — alerta segue a regra da zona; o clipe só
+    # é montado se a detecção tocou a zona (sem zona, grava normal).
+    record_clip = bool(cam.get("rec_event"))
+    if record_clip and cam.get("mon_record_zone_only"):
+        # Vale a área desenhada mesmo com a zona de alerta desligada.
+        in_drawn = detection.get("in_drawn_zone",
+                                 detection.get("in_zone"))
+        record_clip = bool(in_drawn or not parse_zone_points(cam))
+    if record_clip:
         def finish():
             clip_rel = build_event_clip(cam, now, settings, kind,
                                         base_name=base_name)
@@ -1767,15 +2194,25 @@ _detection_semaphore = threading.Semaphore(1)
 _detection_slots = {"n": 1}
 
 def detection_loop(cam_id):
-    """Um laço por câmera; o semáforo limita quantas analisam ao mesmo tempo."""
+    """Um laço por câmera; o semáforo limita quantas analisam ao mesmo tempo.
+
+    v1.7.0: zona de alerta filtra as detecções; horário de vigia segura
+    os alertas fora da janela; câmera tampada/virada e pessoa parada
+    muito tempo são vigiados aqui (tudo com liga/desliga; desligado =
+    comportamento anterior)."""
     width, height = 320, 180
     frame_size = width * height * 3  # colorido (BGR): o modelo precisa de cor
     while True:
         cam = get_camera(cam_id)
         settings = get_settings()
-        if (not cam or not (cam.get("host") or "").strip() or not cam.get("alert")
-                or not any(kind_enabled(cam, k) for k in DETECTION_KINDS)
+        wants_alert = bool(cam and cam.get("alert") and any(
+            kind_enabled(cam, k) for k in DETECTION_KINDS))
+        wants_tamper = bool(cam and settings.get("mon_tamper", True)
+                            and cam.get("mon_tamper", 1))
+        if (not cam or not (cam.get("host") or "").strip()
+                or not (wants_alert or wants_tamper)
                 or not schedule_active(cam.get("schedule")) or not HAS_CV2):
+            _cam_state[cam_id] = {"tamper": False}
             time.sleep(10)
             continue
         # Ajusta o número de câmeras analisando simultaneamente
@@ -1789,15 +2226,22 @@ def detection_loop(cam_id):
         cmd += ["-an", "-vf", "fps=%d,scale=%d:%d" % (fps, width, height),
                 "-pix_fmt", "bgr24", "-f", "rawvideo", "-"]
         proc = None
+        frames = 0
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL)
             prev = None
-            frames = 0
             last_event = {}  # espera entre alertas por tipo (anti-spam)
             cooldown = int(settings["event_cooldown_seconds"])
             motion_limit = SENSITIVITY.get(cam.get("sensitivity") or "media",
                                            SENSITIVITY["media"])[0]
+            tamper_since = 0.0       # desde quando o quadro está suspeito
+            tamper_alerted = 0.0     # último alerta de tampada
+            loiter_since = 0.0       # pessoa presente desde
+            loiter_alerted = False   # já avisou desta permanência
+            person_last_seen = 0.0
+            last_periodic = 0.0      # detecção periódica (parado)
+            last_before_save = 0.0   # foto "antes" guardada
             while True:
                 raw = proc.stdout.read(frame_size)
                 if len(raw) < frame_size:
@@ -1806,28 +2250,127 @@ def detection_loop(cam_id):
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape(
                     (height, width, 3))
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                if prev is not None:
+                now_ts = time.time()
+                fresh_settings = settings
+                # 14: guarda o quadro atual como futura foto "antes"
+                # (leve: 320x180 a cada ~5 s, só com a opção ligada).
+                if (fresh_settings.get("mon_before_after", True)
+                        and cam.get("mon_before_after", 1)
+                        and now_ts - last_before_save >= 5):
+                    last_before_save = now_ts
+                    try:
+                        snap_dir = os.path.join(
+                            DATA_DIR, "snapshots", "cam%d" % cam_id)
+                        os.makedirs(snap_dir, exist_ok=True)
+                        cv2.imwrite(os.path.join(snap_dir, "_antes.jpg"),
+                                    frame)
+                    except Exception:
+                        pass
+                # 10: câmera tampada/virada (quadro escuro/sem variação
+                # por 60 s seguidos; realerta no máximo a cada 30 min).
+                if wants_tamper:
+                    suspect = tamper_suspect(float(gray.mean()),
+                                             float(gray.std()))
+                    if suspect:
+                        if not tamper_since:
+                            tamper_since = now_ts
+                        elif (now_ts - tamper_since >= 60
+                              and now_ts - tamper_alerted >= 1800
+                              and watch_active(cam)):
+                            tamper_alerted = now_ts
+                            register_event(
+                                get_camera(cam_id), get_settings(),
+                                {"kind": "camera",
+                                 "label": "Câmera tampada ou virada",
+                                 "confidence": 0, "box": None,
+                                 "note": "Quadro escuro ou sem variação "
+                                         "por mais de 1 minuto."})
+                    else:
+                        tamper_since = 0.0
+                    _cam_state[cam_id] = {
+                        "tamper": bool(tamper_since
+                                       and now_ts - tamper_since >= 60)}
+                if prev is not None and wants_alert:
                     frac = motion_fraction(prev, gray, cam)
-                    now_ts = time.time()
+                    # 16: pessoa parada não gera movimento; com a opção
+                    # ligada, analisa também a cada ~10 s sem movimento.
+                    loiter_on = bool(cam.get("mon_loiter")
+                                     and kind_enabled(cam, "pessoa"))
+                    periodic = loiter_on and now_ts - last_periodic >= 10
                     ready = [k for k in DETECTION_KINDS
                              if kind_enabled(cam, k)
                              and now_ts - last_event.get(k, 0.0) >= cooldown]
-                    if frac >= motion_limit and ready:
+                    if ((frac >= motion_limit and ready) or periodic) \
+                            and watch_active(cam):
+                        if periodic:
+                            last_periodic = now_ts
                         with _detection_semaphore:
                             fresh_cam = get_camera(cam_id)
-                            for det in detect_objects(frame, fresh_cam):
-                                if det["kind"] in ready:
+                            dets = detect_objects(frame, fresh_cam)
+                            drawn = parse_zone_points(fresh_cam)
+                            for det in dets:
+                                det["in_zone"] = detection_in_zone(
+                                    det, fresh_cam)
+                                det["in_drawn_zone"] = (
+                                    box_intersects_zone(det.get("box"),
+                                                        drawn)
+                                    if len(drawn) >= 3 else True)
+                            # 16: permanência de pessoa (na zona, se
+                            # houver; senão na cena).
+                            if loiter_on:
+                                present = any(
+                                    d["kind"] == "pessoa" and d["in_zone"]
+                                    for d in dets)
+                                if present:
+                                    person_last_seen = now_ts
+                                    if not loiter_since:
+                                        loiter_since = now_ts
+                                        loiter_alerted = False
+                                    limit = int(fresh_cam.get(
+                                        "mon_loiter_seconds") or 120)
+                                    if (not loiter_alerted
+                                            and now_ts - loiter_since
+                                            >= limit):
+                                        loiter_alerted = True
+                                        det = next(
+                                            d for d in dets
+                                            if d["kind"] == "pessoa"
+                                            and d["in_zone"])
+                                        register_event(
+                                            fresh_cam, get_settings(),
+                                            dict(det, note=(
+                                                "Pessoa parada há mais "
+                                                "de %d min %s."
+                                                % (max(1, limit // 60),
+                                                   "na zona de alerta"
+                                                   if fresh_cam.get(
+                                                       "zone_enabled")
+                                                   else "na cena"))))
+                                        last_event["pessoa"] = now_ts
+                                elif now_ts - person_last_seen > 30:
+                                    loiter_since = 0.0
+                                    loiter_alerted = False
+                            # Alerta normal: só o que toca a zona (1).
+                            for det in dets:
+                                if det["kind"] in ready and det["in_zone"]:
                                     last_event[det["kind"]] = time.time()
-                                    register_event(fresh_cam, get_settings(),
-                                                   det)
+                                    register_event(fresh_cam,
+                                                   get_settings(), det)
                                     break
                 prev = gray
                 # Reavalia a configuração a cada ~30 s sem derrubar o fluxo
                 if int(time.time()) % 30 == 0:
                     fresh = get_camera(cam_id)
-                    if (not fresh.get("alert")
-                            or fresh.get("host") != cam.get("host")
+                    settings = get_settings()
+                    if (fresh.get("host") != cam.get("host")
                             or not schedule_active(fresh.get("schedule"))):
+                        break
+                    cam = fresh
+                    wants_alert = bool(cam.get("alert") and any(
+                        kind_enabled(cam, k) for k in DETECTION_KINDS))
+                    wants_tamper = bool(settings.get("mon_tamper", True)
+                                        and cam.get("mon_tamper", 1))
+                    if not (wants_alert or wants_tamper):
                         break
         except Exception as exc:
             log("Câmera %d: detecção interrompida (%s)" % (cam_id, exc))
@@ -2546,7 +3089,7 @@ PWA_MANIFEST = {
 }
 
 SERVICE_WORKER_JS = r"""
-const CACHE = 'cameras-shell-v1.6.1';
+const CACHE = 'cameras-shell-v1.7.0';
 const SHELL = ['/', '/manifest.webmanifest', '/icons/icon-192.png',
                '/icons/icon-512.png', '/icons/icon-maskable-512.png'];
 self.addEventListener('install', e => {
@@ -2708,6 +3251,9 @@ class Handler(BaseHTTPRequestHandler):
                     "buffer": workers.running(c["id"], "buffer"),
                 } for c in cameras},
             }
+            payload["camera_state"] = {
+                str(c["id"]): _cam_state.get(c["id"], {"tamper": False})
+                for c in cameras}
             payload["detection_model"] = detection_model_status()
             payload.update(status_extra(cameras))
             self.send_json(payload)
@@ -2732,7 +3278,7 @@ class Handler(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(parsed.query)
             kind_filter = (q.get("kind", [""])[0] or "").strip().lower()
             with db() as c:
-                if kind_filter in DETECTION_KINDS:
+                if kind_filter in DETECTION_KINDS + ("camera",):
                     rows = [dict(r) for r in c.execute(
                         "SELECT * FROM events WHERE kind=? "
                         "ORDER BY id DESC LIMIT 200", (kind_filter,))]
@@ -2757,7 +3303,55 @@ class Handler(BaseHTTPRequestHandler):
                     r["box"] = box if isinstance(box, list) and len(box) == 4 else None
                 except Exception:
                     r["box"] = None
+                r["note"] = r.get("note") or ""
+                try:
+                    rel = json.loads(r.get("related") or "[]")
+                    r["related"] = rel if isinstance(rel, list) else []
+                except Exception:
+                    r["related"] = []
+                r["snapshot_before"] = r.get("snapshot_before") or ""
+                r["snapshot_after"] = r.get("snapshot_after") or "" 
             self.send_json(rows)
+            return
+        if path == "/api/summary/today":
+            if not self.require_auth():
+                return
+            q = urllib.parse.parse_qs(parsed.query)
+            date_str = (q.get("date", [""])[0] or "").strip() or None
+            if date_str and not re.fullmatch(r"\d{4}-\d{2}-\d{2}",
+                                             date_str):
+                self.send_json({"error": "data inválida (use AAAA-MM-DD)"},
+                               400)
+                return
+            self.send_json(daily_summary(date_str))
+            return
+        if path == "/api/monitoring":
+            # Contrato p/ o APK v3.9: globais + por câmera, mesmos
+            # campos de /api/settings e /api/cameras.
+            if not self.require_auth():
+                return
+            settings = get_settings()
+            self.send_json({
+                "version": APP_VERSION,
+                "global": {k: settings[k] for k in (
+                    "mon_follow_person", "mon_follow_window_seconds",
+                    "mon_tamper", "mon_daily_summary", "mon_unknown_only",
+                    "mon_before_after", "dark_mode")},
+                "cameras": [{
+                    "id": c["id"], "name": c["name"],
+                    "zone_enabled": c["zone_enabled"],
+                    "zone_points": c["zone_points"],
+                    "watch_enabled": c["watch_enabled"],
+                    "watch_start": c["watch_start"],
+                    "watch_end": c["watch_end"],
+                    "mon_tamper": c["mon_tamper"],
+                    "mon_loiter": c["mon_loiter"],
+                    "mon_loiter_seconds": c["mon_loiter_seconds"],
+                    "mon_before_after": c["mon_before_after"],
+                    "mon_record_zone_only": c["mon_record_zone_only"],
+                    "map_x": c["map_x"], "map_y": c["map_y"],
+                } for c in (public_camera(c) for c in get_cameras())],
+            })
             return
         if path == "/api/recordings":
             if not self.require_auth():
@@ -3032,9 +3626,38 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             for key in ("alert", "rec_event", "rec24", "detect_person",
-                        "detect_vehicle", "detect_animal"):
+                        "detect_vehicle", "detect_animal",
+                        "zone_enabled", "watch_enabled", "mon_tamper",
+                        "mon_loiter", "mon_before_after",
+                        "mon_record_zone_only"):
                 if key in data:
                     fields[key] = 1 if data[key] else 0
+            try:
+                if "zone_points" in data:
+                    fields["zone_points"] = json.dumps(
+                        validate_zone_points(data["zone_points"]))
+                if "watch_start" in data:
+                    fields["watch_start"] = validate_watch_time(
+                        data["watch_start"], "Início da vigia")
+                if "watch_end" in data:
+                    fields["watch_end"] = validate_watch_time(
+                        data["watch_end"], "Fim da vigia")
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            if "mon_loiter_seconds" in data:
+                try:
+                    fields["mon_loiter_seconds"] = max(
+                        15, min(3600, int(data["mon_loiter_seconds"])))
+                except (TypeError, ValueError):
+                    pass
+            for key in ("map_x", "map_y"):
+                if key in data:
+                    try:
+                        v = float(data[key])
+                        fields[key] = -1.0 if v < 0 else min(1.0, v)
+                    except (TypeError, ValueError):
+                        pass
             if "detect_confidence" in data:
                 try:
                     fields["detect_confidence"] = min(
@@ -3201,6 +3824,66 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("UPDATE events SET drive_status='pendente' WHERE drive_status='erro' AND clip!='' AND kind='pessoa'")
             self.send_json({"ok": True})
             return
+        m = re.match(r"^/api/cameras/(\d+)/(zone|monitoring)$", path)
+        if m:
+            cam_id = int(m.group(1))
+            if not get_camera(cam_id):
+                self.send_json({"error": "câmera não encontrada"}, 404)
+                return
+            fields = {}
+            try:
+                if "zone_points" in data:
+                    fields["zone_points"] = json.dumps(
+                        validate_zone_points(data["zone_points"]))
+                if "watch_start" in data:
+                    fields["watch_start"] = validate_watch_time(
+                        data["watch_start"], "Início da vigia")
+                if "watch_end" in data:
+                    fields["watch_end"] = validate_watch_time(
+                        data["watch_end"], "Fim da vigia")
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            for key in ("zone_enabled", "watch_enabled", "mon_tamper",
+                        "mon_loiter", "mon_before_after",
+                        "mon_record_zone_only"):
+                if key in data:
+                    fields[key] = 1 if data[key] else 0
+            if "mon_loiter_seconds" in data:
+                try:
+                    fields["mon_loiter_seconds"] = max(
+                        15, min(3600, int(data["mon_loiter_seconds"])))
+                except (TypeError, ValueError):
+                    pass
+            for key in ("map_x", "map_y"):
+                if key in data:
+                    try:
+                        v = float(data[key])
+                        fields[key] = -1.0 if v < 0 else min(1.0, v)
+                    except (TypeError, ValueError):
+                        pass
+            if fields:
+                assignments = ", ".join("%s=?" % k for k in fields)
+                with _db_lock, db() as c:
+                    c.execute("UPDATE cameras SET %s WHERE id=?"
+                              % assignments,
+                              list(fields.values()) + [cam_id])
+            self.send_json(public_camera(get_camera(cam_id)))
+            return
+        if path == "/api/summary/video":
+            if not get_settings().get("mon_daily_summary", True):
+                self.send_json({"error": "resumo do dia está desligado "
+                                         "nas Configurações"}, 400)
+                return
+            date_str = str(data.get("date") or "").strip() or None
+            if date_str and not re.fullmatch(r"\d{4}-\d{2}-\d{2}",
+                                             date_str):
+                self.send_json({"error": "data inválida (use AAAA-MM-DD)"},
+                               400)
+                return
+            result = build_summary_video(date_str)
+            self.send_json(result, 200 if result["ok"] else 400)
+            return
         if path == "/api/cleanup":
             total = cleanup_once()
             self.send_json({"ok": True, "recordings_gb": round(total / 1e9, 2)})
@@ -3221,10 +3904,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <link rel="apple-touch-icon" href="/icons/icon-192.png">
 <title>Câmeras do Diego</title>
 <style>
-:root{--red:#b71c1c;--dark:#263238;--bg:#fff8f0;--teal:#00695c;--warn:#fff3e0}
+:root{--red:#b71c1c;--dark:#263238;--bg:#fff8f0;--teal:#00695c;--warn:#fff3e0;--card:#fff;--line:#e0e0e0;--muted:#555}
+body.dark{--dark:#eceff1;--bg:#12181c;--warn:#3e2723;--card:#1d262c;--line:#37474f;--muted:#b0bec5}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--dark)}
 header{background:var(--red);color:#fff;padding:14px 16px}header h1{margin:0;font-size:22px}
-nav{display:flex;gap:6px;flex-wrap:wrap;padding:10px 12px;background:#fff;border-bottom:1px solid #ddd}
+nav{display:flex;gap:6px;flex-wrap:wrap;padding:10px 12px;background:var(--card);border-bottom:1px solid #ddd}
 nav button{border:0;border-radius:999px;padding:8px 14px;background:#eee;cursor:pointer;font-size:15px}
 nav button.on{background:var(--red);color:#fff}
 main{padding:14px;max-width:1400px;margin:auto}
@@ -3232,23 +3916,38 @@ main{padding:14px;max-width:1400px;margin:auto}
 header{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 header .hbtns button{border:1px solid #ffcdd2;background:transparent;color:#fff;border-radius:999px;padding:7px 13px;cursor:pointer;font-size:14px;margin-left:6px}
 #toast{position:fixed;right:14px;bottom:14px;background:var(--dark);color:#fff;border-radius:12px;padding:13px 16px;max-width:min(92vw,380px);display:none;z-index:20;box-shadow:0 6px 24px rgba(0,0,0,.35);cursor:pointer}
-.card{background:#fff;border:1px solid #e0e0e0;border-radius:14px;padding:14px;margin:10px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:10px 0}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
 .banner{background:var(--warn);border-radius:12px;padding:12px;margin:10px 0}
-button.act{background:var(--teal);color:#fff;border:0;border-radius:10px;padding:10px 14px;cursor:pointer;margin:4px 4px 4px 0}
+button.act{background:var(--teal);color:#fff;border:0;border-radius:999px;padding:10px 14px;cursor:pointer;margin:4px 4px 4px 0}
 button.alt{background:var(--dark)}button.danger{background:var(--red)}
 label{display:block;margin:10px 0 4px;font-weight:600}
-input,select,textarea{width:100%;padding:10px;border:1px solid #bbb;border-radius:8px;font-size:16px}
+input,select,textarea{width:100%;padding:10px;border:1px solid #bbb;border-radius:12px;font-size:16px;background:var(--card);color:var(--dark)}
 .switch{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #f0f0f0}
 .switch input{width:auto;transform:scale(1.4)}
 img.snap{width:100%;border-radius:10px;background:#111;aspect-ratio:16/9;object-fit:cover}
-small{color:#555}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+small{color:var(--muted)}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 #login{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:16px;z-index:9}
 #login .card{width:100%;max-width:380px}
 #live{position:fixed;inset:0;background:#000;display:none;z-index:8}
 #live img{width:100%;height:100%;object-fit:contain}
 #live button{position:absolute;top:12px;right:12px}
-table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #eee;text-align:left}
+table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid var(--line);text-align:left}
+details.card>summary,details.fold>summary{cursor:pointer;font-weight:700;font-size:17px;padding:2px 0}
+details.fold{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin:10px 0}
+.dot{display:inline-block;width:13px;height:13px;border-radius:50%;vertical-align:-1px;margin-right:6px}
+.dot.on{background:#2e7d32}.dot.off{background:#c62828}.dot.tamper{background:#ef6c00}.dot.none{background:#9e9e9e}
+.camcard{border-top:6px solid #9e9e9e}.camcard.on{border-top-color:#2e7d32}.camcard.off{border-top-color:#c62828}.camcard.tamper{border-top-color:#ef6c00}
+img.big{width:100%;border-radius:12px;background:#111;aspect-ratio:16/9;object-fit:cover}
+.ba{display:grid;grid-template-columns:1fr 1fr;gap:8px}.ba img{width:100%;border-radius:10px;background:#111}
+.zonewrap{position:relative;line-height:0}.zonewrap img{width:100%;border-radius:10px;background:#111;aspect-ratio:16/9;object-fit:cover}
+.zonewrap canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair}
+#houseMap{position:relative;height:260px;border:2px solid var(--line);border-radius:14px;background:repeating-linear-gradient(0deg,transparent,transparent 31px,var(--line) 32px),repeating-linear-gradient(90deg,transparent,transparent 31px,var(--line) 32px),var(--bg);overflow:hidden}
+.mapdot{position:absolute;transform:translate(-50%,-50%);border:0;border-radius:999px;padding:7px 11px;background:var(--teal);color:#fff;cursor:grab;font-size:13px;white-space:nowrap;touch-action:none}
+.timeline{position:relative;height:54px;border-bottom:3px solid var(--line);margin:8px 0 2px}
+.timeline .tick{position:absolute;bottom:0;width:9px;height:26px;border-radius:5px;background:var(--teal);transform:translateX(-50%)}
+.timeline .tick.ev{background:var(--red);height:40px}
+.timeline small{position:absolute;bottom:-20px;transform:translateX(-50%)}
 </style>
 </head>
 <body>
@@ -3262,7 +3961,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 </div></div>
 
 <header><div><h1>📹 Câmeras do Diego</h1><small id="statusLine" style="color:#ffd9d9"></small></div>
-<div class="hbtns"><button id="installBtn" onclick="installApp()">📲 Instalar app</button><button onclick="logout()">Sair</button></div></header>
+<div class="hbtns"><button id="darkBtn" onclick="cycleDark()" title="Tema escuro: automático à noite, ligado ou desligado">🌙 Auto</button><button id="installBtn" onclick="installApp()">📲 Instalar app</button><button onclick="logout()">Sair</button></div></header>
 <nav>
 <button data-tab="cameras" class="on" onclick="tab('cameras')">Câmeras</button>
 <button data-tab="eventos" onclick="tab('eventos')">Alertas</button>
@@ -3273,7 +3972,10 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 </nav>
 <main>
 <section id="tab-cameras">
-<div class="banner">Comece testando <b>1 câmera</b>: cadastre o IP e a senha da Conexão NVR, toque em <b>Testar foto</b> e depois em <b>Ao vivo</b>. Seu Umbrel tem pouca memória livre, então a detecção começa leve e em uma câmera só. Depois você liga as outras aqui, uma a uma.</div>
+<details class="fold"><summary>ℹ️ Como começar</summary><div class="banner">Comece testando <b>1 câmera</b>: cadastre o IP e a senha da Conexão NVR, toque em <b>Testar foto</b> e depois em <b>Ao vivo</b>. Seu Umbrel tem pouca memória livre, então a detecção começa leve e em uma câmera só. Depois você liga as outras aqui, uma a uma.</div></details>
+<details class="fold"><summary>🏠 Mapa da casa</summary>
+<p><small>Toque numa câmera para abrir o ao vivo. Arraste o botão dela para o lugar certo da casa (a posição fica salva).</small></p>
+<div id="houseMap"></div></details>
 <div id="camGrid" class="grid"></div>
 </section>
 
@@ -3284,27 +3986,34 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <option value="pessoa">Só pessoa</option>
 <option value="carro">Só carro/moto/ônibus/caminhão</option>
 <option value="animal">Só animal</option>
+<option value="camera">Só câmera tampada/virada</option>
 </select></div>
+<details class="fold" ontoggle="if(this.open)loadSummary()"><summary>🗓️ Resumo do dia</summary>
+<div id="summaryBox"><small>Toque para abrir…</small></div>
+<p><button class="act" onclick="makeSummaryVideo()">🎬 Montar vídeo curto do dia</button></p>
+<p id="summaryMsg"></p></details>
 <div id="events"></div></section>
 
 <section id="tab-gravacoes" style="display:none">
 <h2>Gravações e linha do tempo</h2>
 <div id="diskInfo" class="banner"></div>
-<div id="recordings"></div>
+<details class="fold" open><summary>🕐 Linha do tempo de hoje</summary>
+<div id="timeline" class="timeline"></div><p style="margin-top:24px"><small>Verde: gravação 24h • Vermelho: alerta. Da meia-noite (esquerda) às 23:59 (direita).</small></p></details>
+<details class="fold"><summary>📼 Todas as gravações</summary>
+<div id="recordings"></div></details>
 </section>
 
 <section id="tab-config" style="display:none">
 <h2>Configurações gerais</h2>
-<div class="card" id="settingsCard"></div>
-<div class="card"><h3>Estimativa de espaço</h3><div id="estimate"></div></div>
+<details class="fold"><summary>⚙️ Opções gerais e monitoramento</summary><div id="settingsCard"></div></details>
+<details class="fold"><summary>💾 Estimativa de espaço</summary><div id="estimate"></div></details>
 </section>
 
 <section id="tab-drive" style="display:none">
 <h2>Google Drive</h2>
 <div class="banner">O envio é feito pelo Umbrel, em segundo plano. Padrão: <b>só alertas de pessoa</b> (você pode incluir carro e animal aqui embaixo). A configuração fica só neste Umbrel — nunca envie sua senha ou chave do Google no chat nem para ninguém.</div>
-<div class="card" id="driveCard"></div>
-<div class="card">
-<h3>Conectar sua conta — assistente fácil</h3>
+<details class="fold"><summary>☁️ Opções do Google Drive</summary><div id="driveCard"></div></details>
+<details class="fold"><summary>🔑 Conectar sua conta — assistente fácil</summary><div>
 <p id="driveState"><b>Estado:</b> conferindo…</p>
 <p>São 4 passos no site do Google, <b>uma única vez</b>. Faça um de cada vez, sem pressa. Em cada página, confira no topo se o projeto selecionado é o <b>cameras-diego</b>.</p>
 <ol>
@@ -3330,13 +4039,14 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <textarea id="rcloneConf" rows="6" placeholder="[gdrive]&#10;type = drive&#10;..."></textarea>
 <p><button class="act alt" onclick="saveRclone()">Salvar configuração</button></p>
 </details>
-</div>
+</div></details>
 </section>
 
 
 <section id="tab-ajuda" style="display:none">
 <h2>Ajuda</h2>
-<div class="card" id="appCard">
+<details class="fold"><summary>📲 App no Brave, notificações e ajuda</summary>
+<div id="appCard">
 <h3>📲 Usar como app no Brave (janela própria, sem abas)</h3>
 <p id="pwaState">Conferindo o navegador…</p>
 <p><button class="act" id="installBtn2" onclick="installApp()">Instalar app</button></p>
@@ -3373,7 +4083,9 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <p>O Umbrel roda em horário universal (UTC), que é 3 horas na frente do horário daqui. Por isso, antes, os vídeos saíam nomeados 3 horas adiantados. Agora o painel usa o <b>fuso horário</b> das Configurações (padrão <b>America/Sao_Paulo</b>) nos nomes das gravações 24 horas, dos vídeos e fotos de alerta, nos horários exibidos e nas pastas do Google Drive. Confira a hora atual do painel na barra vermelha, no topo. Vídeo e foto de alerta levam o nome da câmera no arquivo (ex.: <code>entrada_2026-12-26_12-29-38-pessoa.mp4</code>); dá para desligar em Configurações. Os arquivos antigos <b>não foram renomeados</b> — continuam tocando normalmente —, mas o horário exibido deles já aparece corrigido.</p>
 <h3>Segurança</h3>
 <p>Use este painel só na rede de casa ou pelo Tailscale. Não abra portas do roteador para ele nem para as câmeras.</p>
-</div>
+<h3>Zona de alerta e monitoramento (v1.7.0)</h3>
+<p>Em cada câmera, <b>Zona de alerta</b>: toque na foto para marcar os cantos da área (3 ou mais pontos) e salve. Com a zona ligada, só alerta se qualquer parte da pessoa/carro/animal tocar a área. Em <b>Monitoramento</b> ficam horário de vigia, câmera tampada/virada, pessoa parada muito tempo, foto antes/depois e gravar clipe só na zona. Nas Configurações ficam os liga/desliga gerais: seguir pessoa entre câmeras, resumo do dia e <b>só pessoa desconhecida</b> — atenção: <b>não há reconhecimento facial</b>; com essa opção ligada, <b>toda</b> pessoa é tratada como desconhecida. Desligar qualquer opção não apaga o que você configurou.</p>
+</div></details>
 </section>
 </main>
 
@@ -3381,7 +4093,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <div id="toast" onclick="this.style.display='none';tab('eventos')"></div>
 
 <script>
-let cameras=[], settings={}, setupNeeded=false;
+let cameras=[], settings={}, setupNeeded=false, camOnline={}, camState={}, zonePts={};
 const $=id=>document.getElementById(id);
 async function api(path,opts){
   const r=await fetch(path,opts);
@@ -3410,6 +4122,28 @@ async function doLogin(){
     $('login').style.display='none'; loadAll(); startNotifyPolling();
   }catch(e){$('loginErr').textContent=e.message;}
 }
+function applyDark(){
+  const mode=settings.dark_mode||'auto';
+  const h=new Date().getHours();
+  const dark=mode==='on'||(mode==='auto'&&(h>=18||h<6));
+  document.body.classList.toggle('dark',dark);
+  const b=$('darkBtn');
+  if(b)b.textContent=mode==='auto'?'🌙 Auto':(mode==='on'?'🌙 Ligado':'☀️ Desligado');
+}
+async function cycleDark(){
+  const order=['auto','on','off'];
+  const next=order[(order.indexOf(settings.dark_mode||'auto')+1)%3];
+  try{settings=await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dark_mode:next})});}catch(e){}
+  applyDark();
+}
+setInterval(applyDark,60000);
+function camStatus(c){
+  if(!c.configured)return['none','não cadastrada'];
+  if(camState[c.id]&&camState[c.id].tamper)return['tamper','tampada/virada?'];
+  if(camOnline[c.id]===false)return['off','fora do ar'];
+  if(camOnline[c.id]===true)return['on','online'];
+  return['none','conferindo…'];
+}
 function tab(name){
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.tab===name));
   ['cameras','eventos','gravacoes','config','drive','ajuda'].forEach(t=>
@@ -3422,19 +4156,42 @@ function switchRow(label,id,checked){
   return `<div class="switch"><span>${label}</span><input type="checkbox" id="${id}" ${checked?'checked':''}></div>`;
 }
 function renderCameras(){
-  $('camGrid').innerHTML=cameras.map(c=>`
-  <div class="card">
-    <h3>📹 ${esc(c.name)}</h3>
+  $('camGrid').innerHTML=cameras.map(c=>{const st=camStatus(c);return `
+  <div class="card camcard ${st[0]}">
+    <h3><span class="dot ${st[0]}"></span>📹 ${esc(c.name)} <small>(${st[1]})</small></h3>
     <img class="snap" id="snap-${c.id}" alt="" ${c.configured?`src="/api/cameras/${c.id}/snapshot.jpg?t=${Date.now()}" onerror="this.style.display='none'"`:''}>
     <p><small>${c.configured?'Cadastrada':'Ainda não cadastrada'} •
     Alerta ${c.alert?'ligado':'desligado'} • Detecta: ${[c.detect_person?'pessoa':null,c.detect_vehicle?'carro':null,c.detect_animal?'animal':null].filter(Boolean).join(', ')||'nada'} • Grava evento ${c.rec_event?'sim':'não'} • 24h ${c.rec24?'ligado':'desligado'}${c.host?' • IP '+esc(c.host):''}</small></p>
     ${c.ip_notice?`<div class="banner">🔎 ${esc(c.ip_notice)}</div>`:''}
+    ${st[0]==='tamper'?'<div class="banner">⚠️ Câmera tampada ou virada? O quadro está escuro ou sem variação.</div>':''}
     <div class="row">
       <button class="act" onclick="openLive(${c.id})">▶ Ao vivo</button>
       <button class="act alt" onclick="testSnap(${c.id})">Testar foto</button>
       ${c.configured?`<button class="act alt" onclick="rediscoverNow(${c.id})">Procurar câmera agora</button>`:''}
     </div>
-    <details><summary><b>Editar câmera e opções</b></summary>
+    <details class="fold" ontoggle="if(this.open)initZone(${c.id})"><summary>🎯 Zona de alerta ${c.zone_enabled?'(ligada)':'(desligada)'}</summary>
+      <p><small>Toque na foto para marcar os cantos da área (3 ou mais pontos). Com a zona ligada, só alerta se <b>qualquer parte</b> da pessoa, carro ou animal tocar a área. Sem zona ou desligada, alerta como antes.</small></p>
+      <div class="zonewrap"><img id="zoneimg-${c.id}" alt="" ${c.configured?`src="/api/cameras/${c.id}/snapshot.jpg?t=${Date.now()}"`:''}><canvas id="zonecv-${c.id}"></canvas></div>
+      ${switchRow('Zona de alerta ligada','zoneon-'+c.id,c.zone_enabled)}
+      <div class="row"><button class="act alt" onclick="zoneUndo(${c.id})">↩ Desfazer ponto</button>
+      <button class="act alt" onclick="zoneClear(${c.id})">Limpar</button>
+      <button class="act" onclick="saveZone(${c.id})">Salvar zona</button></div>
+      <p id="zonemsg-${c.id}"></p>
+    </details>
+    <details class="fold"><summary>👁️ Monitoramento desta câmera</summary>
+      ${switchRow('Horário de vigia (fora dele não alerta)','watchon-'+c.id,c.watch_enabled)}
+      <label>Começa às</label><input id="watchstart-${c.id}" type="time" value="${esc(c.watch_start||'22:00')}">
+      <label>Termina às</label><input id="watchend-${c.id}" type="time" value="${esc(c.watch_end||'06:00')}">
+      ${switchRow('Avisar se a câmera for tampada ou virada','montamper-'+c.id,c.mon_tamper)}
+      ${switchRow('Avisar se a pessoa ficar parada muito tempo','monloiter-'+c.id,c.mon_loiter)}
+      <label>Parada por mais de (segundos)</label><input id="loitersec-${c.id}" type="number" min="15" max="3600" value="${c.mon_loiter_seconds||120}">
+      ${switchRow('Foto antes e depois do alerta','monba-'+c.id,c.mon_before_after)}
+      ${switchRow('Gravar clipe só quando entrar na zona','monreczone-'+c.id,c.mon_record_zone_only)}
+      <p><small>Desligar não apaga o que você configurou. O horário de vigia pode atravessar a meia-noite (ex.: 22:00 até 06:00).</small></p>
+      <p><button class="act" onclick="saveMonitoring(${c.id})">Salvar monitoramento</button></p>
+      <p id="monmsg-${c.id}"></p>
+    </details>
+    <details class="fold"><summary><b>Editar câmera e opções</b></summary>
       <label>Nome do local</label><input id="name-${c.id}" value="${esc(c.name)}">
       <label>IP da câmera (só o número, ex.: 192.168.0.25)</label><input id="host-${c.id}" value="${esc(c.host)}" placeholder="192.168.0.25">
       <label>Porta</label><input id="port-${c.id}" type="number" value="${c.port}">
@@ -3486,7 +4243,95 @@ function renderCameras(){
       <p><button class="act" onclick="saveCamera(${c.id})">Salvar câmera</button></p>
       <p id="msg-${c.id}"></p>
     </details>
-  </div>`).join('');
+  </div>`;}).join('');
+  renderMap();
+}
+function renderMap(){
+  const el=$('houseMap');if(!el)return;
+  el.innerHTML=cameras.map((c,i)=>{
+    const x=c.map_x>=0?c.map_x*100:12+i*19, y=c.map_y>=0?c.map_y*100:50;
+    return `<button class="mapdot" data-cam="${c.id}" style="left:${x}%;top:${y}%">📹 ${esc(c.name)}</button>`;
+  }).join('');
+  el.querySelectorAll('.mapdot').forEach(dot=>{
+    let moved=false;
+    dot.addEventListener('pointerdown',e=>{
+      moved=false;dot.setPointerCapture(e.pointerId);
+      const move=ev=>{
+        const r=el.getBoundingClientRect();
+        const x=Math.min(100,Math.max(0,(ev.clientX-r.left)/r.width*100));
+        const y=Math.min(100,Math.max(0,(ev.clientY-r.top)/r.height*100));
+        if(Math.abs(x-parseFloat(dot.style.left))>1||Math.abs(y-parseFloat(dot.style.top))>1)moved=true;
+        dot.style.left=x+'%';dot.style.top=y+'%';
+      };
+      const up=async()=>{
+        dot.removeEventListener('pointermove',move);
+        dot.removeEventListener('pointerup',up);
+        if(moved){
+          const id=Number(dot.dataset.cam);
+          try{await api('/api/cameras/'+id+'/monitoring',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({map_x:parseFloat(dot.style.left)/100,map_y:parseFloat(dot.style.top)/100})});
+          const c=cameras.find(k=>k.id===id);if(c){c.map_x=parseFloat(dot.style.left)/100;c.map_y=parseFloat(dot.style.top)/100;}}catch(err){}
+        }else openLive(Number(dot.dataset.cam));
+      };
+      dot.addEventListener('pointermove',move);
+      dot.addEventListener('pointerup',up);
+    });
+  });
+}
+function drawZone(id){
+  const cv=$('zonecv-'+id);if(!cv)return;
+  const r=cv.parentElement.getBoundingClientRect();
+  cv.width=Math.max(300,r.width);cv.height=Math.max(170,r.height);
+  const ctx=cv.getContext('2d');const pts=zonePts[id]||[];
+  ctx.clearRect(0,0,cv.width,cv.height);
+  if(pts.length){
+    ctx.beginPath();
+    pts.forEach((p,i)=>i?ctx.lineTo(p[0]*cv.width,p[1]*cv.height):ctx.moveTo(p[0]*cv.width,p[1]*cv.height));
+    if(pts.length>=3){ctx.closePath();ctx.fillStyle='rgba(255,193,7,.30)';ctx.fill();}
+    ctx.strokeStyle='#ffc107';ctx.lineWidth=3;ctx.stroke();
+    pts.forEach(p=>{ctx.beginPath();ctx.arc(p[0]*cv.width,p[1]*cv.height,7,0,7);ctx.fillStyle='#ffc107';ctx.fill();});
+  }
+  const m=$('zonemsg-'+id);
+  if(m&&!m.dataset.saved)m.textContent=pts.length?pts.length+' ponto(s) marcados'+(pts.length<3?' — marque pelo menos 3.':' — toque em Salvar zona.'):'Nenhum ponto: toque na foto para marcar a área.';
+}
+function initZone(id){
+  const c=cameras.find(k=>k.id===id);
+  zonePts[id]=(c&&c.zone_points?c.zone_points:[]).map(p=>[p[0],p[1]]);
+  const cv=$('zonecv-'+id);
+  if(cv&&!cv.dataset.bound){
+    cv.dataset.bound='1';
+    cv.addEventListener('pointerdown',e=>{
+      const r=cv.getBoundingClientRect();
+      zonePts[id]=zonePts[id]||[];
+      if(zonePts[id].length>=20)return;
+      zonePts[id].push([Math.round((e.clientX-r.left)/r.width*10000)/10000,
+                        Math.round((e.clientY-r.top)/r.height*10000)/10000]);
+      const m=$('zonemsg-'+id);if(m)delete m.dataset.saved;
+      drawZone(id);
+    });
+  }
+  setTimeout(()=>drawZone(id),60);
+}
+function zoneUndo(id){(zonePts[id]||[]).pop();drawZone(id);}
+function zoneClear(id){zonePts[id]=[];drawZone(id);}
+async function saveZone(id){
+  try{
+    const c=await api('/api/cameras/'+id+'/zone',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({zone_enabled:$('zoneon-'+id).checked,zone_points:zonePts[id]||[]})});
+    const i=cameras.findIndex(k=>k.id===id);if(i>=0)cameras[i]=c;
+    const m=$('zonemsg-'+id);m.dataset.saved='1';
+    m.textContent='Zona salva ✅ '+(c.zone_enabled?'Ligada: só alerta dentro da área.':'Desligada: alerta como antes (a área fica guardada).');
+  }catch(e){$('zonemsg-'+id).textContent='⚠ '+e.message;}
+}
+async function saveMonitoring(id){
+  try{
+    const c=await api('/api/cameras/'+id+'/monitoring',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({watch_enabled:$('watchon-'+id).checked,watch_start:$('watchstart-'+id).value,
+        watch_end:$('watchend-'+id).value,mon_tamper:$('montamper-'+id).checked,
+        mon_loiter:$('monloiter-'+id).checked,mon_loiter_seconds:Number($('loitersec-'+id).value),
+        mon_before_after:$('monba-'+id).checked,mon_record_zone_only:$('monreczone-'+id).checked})});
+    const i=cameras.findIndex(k=>k.id===id);if(i>=0)cameras[i]=c;
+    $('monmsg-'+id).textContent='Monitoramento salvo ✅';
+  }catch(e){$('monmsg-'+id).textContent='⚠ '+e.message;}
 }
 async function saveCamera(id){
   const body={
@@ -3519,14 +4364,20 @@ function closeLive(){$('live').style.display='none';$('liveImg').src='';
   if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});}
 function liveFullscreen(){const el=$('live');
   if(el.requestFullscreen)el.requestFullscreen().catch(()=>{});}
-const KIND_ICON={pessoa:'🧍',carro:'🚗',animal:'🐶'};
+const KIND_ICON={pessoa:'🧍',carro:'🚗',animal:'🐶',camera:'⚠️'};
 async function loadEvents(){
   const f=$('eventFilter')?$('eventFilter').value:'';
   const rows=await api('/api/events'+(f?'?kind='+f:''));
-  $('events').innerHTML=rows.length?rows.map(e=>`
+  $('events').innerHTML=rows.length?rows.map((e,i)=>`
     <div class="card"><b>${KIND_ICON[e.kind]||''} ${esc(e.label||'Pessoa')}</b>${e.confidence?' • confiança '+Math.round(e.confidence*100)+'%':''}<br>
     <b>${esc(e.camera)}</b> • ${esc(e.created_at.replace('T',' '))}
-    ${e.snapshot?`<p><img class="snap" src="/api/file?path=${encodeURIComponent(e.snapshot)}"></p>`:''}
+    ${e.note?`<p>📌 ${esc(e.note)}</p>`:''}
+    ${e.related&&e.related.length?`<p><small>👣 Seguindo entre câmeras: ${e.related.map(r=>esc(r.camera)+' ('+r.seconds_before+'s antes)').join(' → ')} → ${esc(e.camera)}</small></p>`:''}
+    ${e.snapshot?`<p><img class="${i===0?'big':'snap'}" src="/api/file?path=${encodeURIComponent(e.snapshot)}"></p>`:''}
+    ${(e.snapshot_before||e.snapshot_after)?`<div class="ba">
+      ${e.snapshot_before?`<div><small>Antes</small><img src="/api/file?path=${encodeURIComponent(e.snapshot_before)}"></div>`:'<div></div>'}
+      ${e.snapshot_after?`<div><small>Depois</small><img src="/api/file?path=${encodeURIComponent(e.snapshot_after)}"></div>`:'<div></div>'}
+    </div>`:''}
     <p><small>Drive: ${esc(e.drive_status)}${e.drive_error?' — '+esc(e.drive_error):''}</small></p>
     ${e.clip?`<div class="row">
       <a href="/api/file?path=${encodeURIComponent(e.clip)}"><button class="act">▶ Ver clipe</button></a>
@@ -3535,10 +4386,36 @@ async function loadEvents(){
     </div>`:('<p><small>Clipe ainda sendo montado ou gravação de evento desligada.</small></p>')}
     </div>`).join(''):'<div class="card">Nenhum alerta desse tipo ainda.</div>';
 }
+async function loadSummary(){
+  try{
+    const r=await api('/api/summary/today');
+    const kinds=Object.entries(r.by_kind).map(([k,v])=>(KIND_ICON[k]||'')+' '+k+': '+v).join(' • ')||'nenhum alerta';
+    const cams=Object.entries(r.by_camera).map(([k,v])=>esc(k)+': '+v).join(' • ');
+    $('summaryBox').innerHTML=`<p><b>${esc(r.date)}</b> — ${r.total} alerta(s)${r.first?' • primeiro '+esc(r.first.slice(11,16))+' • último '+esc(r.last.slice(11,16)):''}</p>
+    <p>${kinds}</p>${cams?`<p><small>${cams}</small></p>`:''}
+    ${r.video&&r.video.path?`<p><a href="/api/file?path=${encodeURIComponent(r.video.path)}"><button class="act">▶ Ver vídeo curto do dia</button></a></p>`:''}
+    ${r.video&&r.video.running?'<p><small>Montando o vídeo curto…</small></p>':''}
+    ${r.video&&r.video.error?`<p><small>⚠ ${esc(r.video.error)}</small></p>`:''}`;
+  }catch(e){$('summaryBox').textContent='⚠ '+e.message;}
+}
+async function makeSummaryVideo(){
+  try{
+    const r=await api('/api/summary/video',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    $('summaryMsg').textContent=r.message;
+    setTimeout(loadSummary,6000);
+  }catch(e){$('summaryMsg').textContent='⚠ '+e.message;}
+}
 async function loadRecordings(){
   const [rows,status]=await Promise.all([api('/api/recordings'),api('/api/status')]);
   const d=status.disk;
   $('diskInfo').innerHTML=`Gravações usando <b>${d.recordings_gb} GB</b> de um limite de <b>${d.limit_gb} GB</b>. Espaço livre no disco: ${d.disk_free_gb} GB.${d.warning?' <b>⚠ Espaço acabando!</b>':''}`;
+  const today=new Date().toISOString().slice(0,10);
+  const ticks=rows.filter(r=>r.modified.slice(0,10)===today).map(r=>{
+    const h=Number(r.modified.slice(11,13)),m=Number(r.modified.slice(14,16));
+    const left=((h*60+m)/1440*100).toFixed(1);
+    return `<span class="tick ${r.kind==='evento'?'ev':''}" style="left:${left}%" title="${esc(r.camera)} ${esc(r.modified.slice(11,16))}"></span>`;
+  }).join('');
+  $('timeline').innerHTML=ticks+'<small style="left:2%">00h</small><small style="left:25%">06h</small><small style="left:50%">12h</small><small style="left:75%">18h</small><small style="left:97%">23h</small>';
   $('recordings').innerHTML=rows.length?`<div class="card"><table>
     <tr><th>Quando</th><th>Câmera</th><th>Tipo</th><th>Tamanho</th><th>Drive</th><th></th></tr>
     ${rows.map(r=>`<tr><td>${esc(r.modified.replace('T',' '))}</td><td>${esc(r.camera)}</td>
@@ -3573,6 +4450,21 @@ function renderSettings(){
     <label>Fuso horário (nomes dos arquivos e horários exibidos)</label><input id="s-timezone" type="text" value="${esc(s.timezone||'America/Sao_Paulo')}" placeholder="America/Sao_Paulo">
     <p><small>O Umbrel roda em horário universal (UTC), 3 horas na frente do seu. Este fuso corrige nomes de gravações, alertas, fotos e pastas do Drive. Padrão: <b>America/Sao_Paulo</b>. Outros exemplos: America/Fortaleza, America/Manaus, America/Rio_Branco. Se digitar errado, nada é salvo e aparece o motivo aqui embaixo.</small></p>
     ${switchRow('Nome da câmera no vídeo e na foto de alerta (ex.: entrada_2026-12-26_12-29-38-pessoa.mp4)','s-alertname',s.alert_name_camera)}
+    <h3>👁️ Monitoramento (geral)</h3>
+    ${switchRow('Seguir pessoa entre câmeras (mostra onde ela foi vista antes)','s-follow',s.mon_follow_person)}
+    <label>Janela para ligar os alertas entre câmeras (segundos)</label><input id="s-follow-window" type="number" min="30" max="3600" value="${s.mon_follow_window_seconds||300}">
+    ${switchRow('Avisar câmera tampada ou virada','s-tamper',s.mon_tamper)}
+    ${switchRow('Resumo do dia (com vídeo curto sob demanda)','s-summary',s.mon_daily_summary)}
+    ${switchRow('Só pessoa desconhecida','s-unknown',s.mon_unknown_only)}
+    <p><small>⚠️ <b>Não há reconhecimento facial.</b> Com “só pessoa desconhecida” ligado, <b>toda</b> pessoa é tratada como desconhecida (o alerta diz “Pessoa desconhecida”).</small></p>
+    ${switchRow('Foto antes e depois do alerta','s-beforeafter',s.mon_before_after)}
+    <p><small>Por câmera (na aba Câmeras): zona de alerta, horário de vigia, pessoa parada muito tempo e gravar clipe só na zona. Desligar não apaga a configuração.</small></p>
+    <label>Tema escuro</label>
+    <select id="s-dark">
+      <option value="auto" ${s.dark_mode==='auto'?'selected':''}>Automático (escuro à noite, 18h–6h)</option>
+      <option value="on" ${s.dark_mode==='on'?'selected':''}>Sempre ligado</option>
+      <option value="off" ${s.dark_mode==='off'?'selected':''}>Desligado</option>
+    </select>
     ${switchRow('Achar câmera sozinho se o IP mudar','s-rediscover',s.auto_rediscover)}
     <label>Espera mínima entre procuras da mesma câmera (minutos)</label><input id="s-rediscover-min" type="number" min="1" max="1440" value="${s.rediscover_interval_minutes}">
     <p><small>Se uma câmera parar de responder, o app procura ela de novo na rede de casa e confirma pelas credenciais cadastradas antes de trocar o IP. Se duas câmeras aceitarem a mesma senha, ele não troca sozinho e avisa aqui no painel. Senhas diferentes em cada câmera evitam essa dúvida.</small></p>
@@ -3612,8 +4504,14 @@ async function saveSettings(){
       events_per_day_estimate:Number($('s-eventsday').value),
       timezone:$('s-timezone').value.trim(),alert_name_camera:$('s-alertname').checked,
       auto_rediscover:$('s-rediscover').checked,
-      rediscover_interval_minutes:Number($('s-rediscover-min').value)})});
-    $('settingsMsg').textContent='Salvo ✅'; loadStatus();
+      rediscover_interval_minutes:Number($('s-rediscover-min').value),
+      mon_follow_person:$('s-follow').checked,
+      mon_follow_window_seconds:Number($('s-follow-window').value),
+      mon_tamper:$('s-tamper').checked,mon_daily_summary:$('s-summary').checked,
+      mon_unknown_only:$('s-unknown').checked,
+      mon_before_after:$('s-beforeafter').checked,
+      dark_mode:$('s-dark').value})});
+    $('settingsMsg').textContent='Salvo ✅'; applyDark(); loadStatus();
   }catch(e){$('settingsMsg').textContent='⚠ '+e.message;}
 }
 async function saveDriveSettings(){
@@ -3662,6 +4560,8 @@ async function retryDrive(){
 
 async function loadStatus(){
   const st=await api('/api/status');
+  camOnline=st.cameras_online||{};camState=st.camera_state||{};
+  renderCameras();
   if(st.detection_model){$('modelState').innerHTML='<b>Modelo de detecção:</b> '+esc(st.detection_model.message);}
   $('statusLine').textContent=`v${st.version} • ${st.now_local||''} (${st.timezone||''}) • Gravações ${st.disk.recordings_gb}/${st.disk.limit_gb} GB • Drive ${st.rclone_configured?'configurado':'não configurado'}${st.detection_model&&!st.detection_model.available?' • ⚠ modelo indisponível (só pessoa)':''}${st.disk.warning?' • ⚠ espaço acabando':''}`;
   $('driveState').innerHTML=st.rclone_configured
@@ -3675,6 +4575,7 @@ async function loadStatus(){
 }
 async function loadAll(render=true){
   [cameras,settings]=await Promise.all([api('/api/cameras'),api('/api/settings')]);
+  applyDark();
   if(render){renderCameras();renderSettings();}
   loadStatus();
 }
