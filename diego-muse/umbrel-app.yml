@@ -1,0 +1,25 @@
+manifestVersion: 1
+id: diego-muse
+category: networking
+name: Muse
+version: "1.0.0"
+tagline: "Navegador leve só para o Muse: abre o muse.ai direto da tela do Umbrel"
+icon: "http://10.0.0.81:27023/icon.png"
+description: >-
+  Atalho leve na tela inicial do Umbrel que abre o muse.ai direto,
+  sem barra de endereço para digitar. O login fica salvo no navegador
+  usado para abrir o Umbrel e o botão voltar retorna para a tela do
+  Umbrel. Não guarda senha nem dados: é só a entrada para o Muse,
+  com todas as funções do site. Containerzinho leve, sem mexer nos
+  apps Cam D, Lírio e Nous.
+developer: Diego
+website: ""
+submitter: Diego
+submission: ""
+repo: ""
+support: ""
+port: 27023
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""

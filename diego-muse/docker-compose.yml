@@ -1,0 +1,18 @@
+version: "2.2"
+services:
+  app_proxy:
+    environment:
+      APP_HOST: diego-muse_web_1
+      APP_PORT: 27023
+      PROXY_AUTH_ADD: "false"
+  web:
+    image: python:3.12-slim
+    restart: on-failure
+    network_mode: host
+    environment:
+      TZ: America/Sao_Paulo
+      MUSE_APP_PORT: "27023"
+    volumes:
+      - /home/umbrel/nous-app:/app
+    command: python3 /app/muse_app.py
+    mem_limit: 64m
