@@ -2,9 +2,9 @@ manifestVersion: 1
 id: diego-breaknet
 category: networking
 name: BreakNet
-version: "1.0.0"
+version: "1.0.1"
 tagline: "Aparelhos da rede: bloquear e desbloquear, horários, visita e histórico"
-icon: "https://umbrel-4.tail4a8532.ts.net/breaknet-icon.png"
+icon: "http://10.0.0.81:27021/breaknet-icon.png"
 description: >-
   Lista os aparelhos da rede de casa e permite bloquear e desbloquear
   cada um, sempre com confirmação antes de aplicar. O bloqueio corta
@@ -22,10 +22,10 @@ repo: ""
 support: ""
 port: 27024
 gallery: []
-path: "https://umbrel-4.tail4a8532.ts.net/breaknet/"
+path: ""
 releaseNotes: >-
-  Primeira versão: lista de aparelhos, bloquear e desbloquear com
-  confirmação via DNS do Pi-hole, painel e alerta, horários, modo
-  visita e histórico. Sem roteador, não expulsa do Wi-Fi.
+  O ícone abre pelo endereço da rede de casa (porta 27024, que leva
+  ao painel local), sem passar pelo Funnel. De fora, continua pelo
+  endereço fixo do Funnel com login.
 defaultUsername: ""
 defaultPassword: ""
