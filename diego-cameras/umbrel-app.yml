@@ -2,7 +2,7 @@ manifestVersion: 1
 id: diego-cameras
 category: networking
 name: Cam D
-version: "1.7.1"
+version: "1.8.0"
 tagline: "Suas câmeras Yoosee: alertas de pessoa, carro e animal, gravações e Google Drive"
 icon: "https://raw.githubusercontent.com/diegogenio18/cameras-do-diego-umbrel/main/diego-cameras/icon.png"
 description: >-
@@ -12,6 +12,15 @@ description: >-
   o limite de espaço e envia os alertas ao Google Drive pelo rclone.
   Todas as opções são ajustáveis no painel, em português.
 releaseNotes: >-
+  v1.8.0: câmera antiga MJPEG (Netwave/Foscam, porta 80, sem RTSP):
+  ao vivo, foto, detecção e gravação em MP4, com controles no painel
+  (girar, centro, patrulha, posições salvas, resolução, brilho,
+  contraste, modo, virar imagem, quadros por segundo, LED, alarme de
+  movimento e de som da própria câmera e reiniciar com confirmação),
+  tudo com liga/desliga e sem apagar a configuração ao desligar.
+  Botão Adicionar câmera para cadastrar além das 5. As Yoosee, os
+  alertas, as gravações, o Google Drive e a senha do painel seguem
+  como antes.
   v1.7.1: zona de alerta por câmera (desenhe a área na foto; só alerta
   se qualquer parte da pessoa, carro ou animal tocar a zona),
   monitoramentos com liga/desliga (seguir pessoa entre câmeras,

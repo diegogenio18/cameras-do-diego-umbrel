@@ -97,7 +97,7 @@ from zoneinfo import ZoneInfo
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.8.0"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 PORT = int(os.environ.get("PORT", "8765"))
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -204,7 +204,9 @@ def init_db():
             mon_before_after INTEGER NOT NULL DEFAULT 1,
             mon_record_zone_only INTEGER NOT NULL DEFAULT 0,
             map_x REAL NOT NULL DEFAULT -1,
-            map_y REAL NOT NULL DEFAULT -1
+            map_y REAL NOT NULL DEFAULT -1,
+            mjpeg_controls INTEGER NOT NULL DEFAULT 1,
+            mjpeg_fps INTEGER NOT NULL DEFAULT 10
         );
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS events(
@@ -262,6 +264,12 @@ def init_db():
                 ("mon_record_zone_only", "INTEGER NOT NULL DEFAULT 0"),
                 ("map_x", "REAL NOT NULL DEFAULT -1"),
                 ("map_y", "REAL NOT NULL DEFAULT -1")):
+            if column not in existing:
+                c.execute("ALTER TABLE cameras ADD COLUMN %s %s" % (column, ddl))
+        # Migração v1.8.0 (aditiva): câmera MJPEG antiga (Netwave/Foscam).
+        for column, ddl in (
+                ("mjpeg_controls", "INTEGER NOT NULL DEFAULT 1"),
+                ("mjpeg_fps", "INTEGER NOT NULL DEFAULT 10")):
             if column not in existing:
                 c.execute("ALTER TABLE cameras ADD COLUMN %s %s" % (column, ddl))
         existing_events = {r[1] for r in c.execute("PRAGMA table_info(events)")}
@@ -627,6 +635,12 @@ def public_camera(cam):
         out["mon_loiter_seconds"] = 120
     out["mon_before_after"] = bool(out.get("mon_before_after", 1))
     out["mon_record_zone_only"] = bool(out.get("mon_record_zone_only", 0))
+    out["is_mjpeg"] = (out.get("path_mode") == "mjpeg")
+    out["mjpeg_controls"] = bool(out.get("mjpeg_controls", 1))
+    try:
+        out["mjpeg_fps"] = int(out.get("mjpeg_fps", 10))
+    except (TypeError, ValueError):
+        out["mjpeg_fps"] = 10
     for k in ("map_x", "map_y"):
         try:
             out[k] = float(out.get(k, -1))
@@ -687,8 +701,22 @@ def valid_session(value):
 # --------------------------------------------------------------------------
 # Endereço do vídeo da câmera
 # --------------------------------------------------------------------------
+def is_mjpeg(cam):
+    """Câmera antiga MJPEG/HTTP (Netwave/Foscam): sem RTSP/ONVIF/áudio,
+    vídeo em /videostream.cgi e foto em /snapshot.cgi na porta 80."""
+    return bool(cam) and (cam.get("path_mode") or "") == "mjpeg"
+
+# fps pedido -> código "rate" do /videostream.cgi (SDK Foscam/Netwave):
+# 0=máximo, 1=20, 3=15, 6=10, 11=5, 14=2, 15=1 fps. O fps do sensor
+# (get_camera_params) não muda pelo camera_control.cgi neste firmware
+# (testado na Netwave do Diego em 2027-01-02), então o controle de fps
+# é a taxa do stream, guardada por câmera (mjpeg_fps).
+MJPEG_RATE = {0: 0, 20: 1, 15: 3, 10: 6, 5: 11, 2: 14, 1: 15}
+
 def stream_path(cam, purpose="record"):
     mode = cam.get("path_mode") or "auto"
+    if mode == "mjpeg":
+        return "/videostream.cgi"
     if mode == "custom":
         p = (cam.get("custom_path") or "/onvif2").strip()
         return p if p.startswith("/") else "/" + p
@@ -700,33 +728,53 @@ def stream_path(cam, purpose="record"):
         return "/onvif2"
     return "/onvif1" if cam.get("quality") == "principal" else "/onvif2"
 
-def rtsp_url(cam, purpose="record"):
+def stream_url(cam, purpose="record"):
     host = (cam.get("host") or "").strip()
     if not host:
         return ""
-    if host.startswith("rtsp://") or host.startswith("rtsps://"):
+    if host.startswith(("rtsp://", "rtsps://", "http://", "https://")):
         return host  # endereço completo informado por Diego (uso avançado/teste)
     if host.startswith("/"):
         return host  # arquivo local (somente para testes)
     user = urllib.parse.quote(cam.get("username") or "admin", safe="")
     password = decrypt_text(cam.get("password_enc") or "")
+    auth = user + ":" + urllib.parse.quote(password, safe="") + "@"
+    if is_mjpeg(cam):
+        # Senha vazia é permitida neste modo (padrão de fábrica da
+        # Netwave após reset); o ffmpeg manda Basic auth com ela vazia.
+        try:
+            fps = int(cam.get("mjpeg_fps", 10))
+        except (TypeError, ValueError):
+            fps = 10
+        if purpose == "detect":
+            fps = min(fps, 5) if fps else 5
+        rate = MJPEG_RATE.get(fps, 6)
+        return "http://%s%s:%d/videostream.cgi?rate=%d" % (
+            auth, host, int(cam.get("port") or 80), rate)
     auth = user + (":" + urllib.parse.quote(password, safe="") if password else "") + "@"
     return "rtsp://%s%s:%d%s" % (auth, host, int(cam.get("port") or 554),
                                  stream_path(cam, purpose))
 
+# Nome antigo mantido: testes e chamadas existentes usam rtsp_url.
+def rtsp_url(cam, purpose="record"):
+    return stream_url(cam, purpose)
+
 def ffmpeg_input_args(cam, purpose="record"):
-    url = rtsp_url(cam, purpose)
+    url = stream_url(cam, purpose)
     args = []
     if url.startswith("rtsp"):
         args += ["-rtsp_transport", cam.get("transport") or "udp",
                  "-timeout", "10000000"]
+    elif url.startswith("http"):
+        # MJPEG/HTTP: sem flags RTSP; timeout de leitura p/ não travar.
+        args += ["-rw_timeout", "10000000"]
     elif url.startswith("/"):
         args += ["-stream_loop", "-1", "-re"]
     args += ["-i", url]
     return args
 
 def redact(text):
-    return re.sub(r"rtsp://[^@\s]+@", "rtsp://***@", str(text))
+    return re.sub(r"(rtsp|https?)://[^@\s]+@", r"\1://***@", str(text))
 
 def log(msg):
     try:
@@ -756,7 +804,7 @@ def estimate(cameras, settings):
     continuous = 0.0
     event_bitrates = []
     for cam in cameras:
-        mbps = 2.0 if cam.get("quality") == "principal" else 0.5
+        mbps = 0.3 if is_mjpeg(cam) else (2.0 if cam.get("quality") == "principal" else 0.5)
         if cam.get("rec24"):
             continuous += mbps * 86400 / 8 / 1000
         if cam.get("rec_event"):
@@ -1051,7 +1099,7 @@ class CameraWorkers:
         return json.dumps([cam.get("host"), cam.get("port"), cam.get("username"),
                            bool(cam.get("password_enc")), cam.get("path_mode"),
                            cam.get("custom_path"), cam.get("transport"),
-                           cam.get("quality"), kind,
+                           cam.get("quality"), cam.get("mjpeg_fps"), kind,
                            configured_timezone(settings)[0]], sort_keys=True)
 
     def _start(self, cam, kind, settings=None):
@@ -1068,7 +1116,15 @@ class CameraWorkers:
             segment = "10"
         cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin"]
         cmd += ffmpeg_input_args(cam, "record")
-        cmd += ["-an", "-c:v", "copy", "-f", "segment", "-segment_time", segment,
+        if is_mjpeg(cam):
+            # MJPEG não entra em MP4 por cópia: transcodifica leve
+            # (320x240/640x480, 10 fps) para o clipe tocar no celular.
+            cmd += ["-an", "-vf", "fps=10", "-c:v", "libx264",
+                    "-preset", "veryfast", "-crf", "28", "-g", "50",
+                    "-pix_fmt", "yuv420p"]
+        else:
+            cmd += ["-an", "-c:v", "copy"]
+        cmd += ["-f", "segment", "-segment_time", segment,
                 "-segment_format", "mp4", "-reset_timestamps", "1",
                 "-strftime", "1", pattern]
         # TZ no processo: o -strftime do ffmpeg nomeia os segmentos
@@ -1461,7 +1517,33 @@ def annotate_snapshot(path, detection, cam=None):
     except Exception:
         return False
 
+def mjpeg_snapshot(cam, out_path, timeout=8):
+    """Foto da câmera MJPEG em /snapshot.cgi com Basic auth (senha
+    vazia permitida). Só IP privado da rede de casa."""
+    host = (cam.get("host") or "").strip()
+    if _ipv4(host) is None:
+        return False
+    url = "http://%s:%d/snapshot.cgi" % (host, int(cam.get("port") or 80))
+    user = cam.get("username") or "admin"
+    password = decrypt_text(cam.get("password_enc") or "")
+    token = base64.b64encode(("%s:%s" % (user, password)).encode()).decode()
+    request = urllib.request.Request(
+        url, headers={"Authorization": "Basic " + token})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            data = response.read(2_000_000)
+        if not data.startswith(b"\xff\xd8"):
+            return False
+        with open(out_path, "wb") as f:
+            f.write(data)
+        return True
+    except Exception:
+        return False
+
 def take_snapshot(cam, out_path, timeout=20):
+    if is_mjpeg(cam):
+        return mjpeg_snapshot(cam, out_path, timeout=min(timeout, 10))
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     cmd += ffmpeg_input_args(cam, "record")
     cmd += ["-frames:v", "1", "-q:v", "3", out_path]
@@ -1620,6 +1702,216 @@ def onvif_device_id(cam, ip):
                 return device_id
     return ""
 
+
+# --------------------------------------------------------------------------
+# Controles da câmera MJPEG antiga (Netwave/Foscam) via CGI (v1.8.0)
+#
+# Comandos do SDK CGI Foscam/Netwave: decoder_control.cgi (girar,
+# centro, patrulha, presets), camera_control.cgi (resolução, brilho,
+# contraste, modo, virar), set_misc.cgi (LED), set_alarm.cgi (alarme
+# de movimento/som) e reboot.cgi. set_alarm/set_misc reenviam TODOS os
+# valores lidos antes, mudando só o pedido — desligar um alarme não
+# apaga sensibilidade, agenda nem o resto. Nunca mexemos em Wi-Fi,
+# usuários, DDNS/UPnP nem senha da câmera. Senha nunca vai para log
+# nem resposta da API; get_params é filtrado (sem usuários/senhas).
+# --------------------------------------------------------------------------
+def mjpeg_cgi(cam, path, params=None, timeout=6):
+    host = (cam.get("host") or "").strip()
+    if _ipv4(host) is None:
+        raise ValueError("IP da câmera inválido para controle MJPEG.")
+    url = "http://%s:%d%s" % (host, int(cam.get("port") or 80), path)
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    user = cam.get("username") or "admin"
+    password = decrypt_text(cam.get("password_enc") or "")
+    token = base64.b64encode(("%s:%s" % (user, password)).encode()).decode()
+    request = urllib.request.Request(
+        url, headers={"Authorization": "Basic " + token})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=timeout) as response:
+        return response.read(262144).decode("utf-8", "replace")
+
+def _cgi_vars(text):
+    return dict(re.findall(r"var (\w+)=([^;]*);", text or ""))
+
+def _cgi_int(values, key, default=0):
+    try:
+        return int(str(values.get(key, default)).strip().strip("'\""))
+    except (TypeError, ValueError):
+        return default
+
+def mjpeg_status(cam):
+    """Estado atual dos controles (leitura). Sem segredos na resposta."""
+    if not is_mjpeg(cam):
+        return {"ok": False, "supported": False,
+                "message": "Esta câmera não é do tipo MJPEG antigo."}
+    try:
+        image = _cgi_vars(mjpeg_cgi(cam, "/get_camera_params.cgi"))
+        misc = _cgi_vars(mjpeg_cgi(cam, "/get_misc.cgi"))
+        params = _cgi_vars(mjpeg_cgi(cam, "/get_params.cgi"))
+    except Exception:
+        return {"ok": False, "supported": True,
+                "message": "Não consegui ler os controles da câmera. "
+                           "Confira se ela está ligada e no IP certo."}
+    return {
+        "ok": True, "supported": True,
+        "resolution": _cgi_int(image, "resolution", 8),
+        "brightness": _cgi_int(image, "brightness", 100),
+        "contrast": _cgi_int(image, "contrast", 4),
+        "mode": _cgi_int(image, "mode", 0),
+        "flip": _cgi_int(image, "flip", 0),
+        "fps": int(cam.get("mjpeg_fps", 10) or 10),
+        "led_mode": _cgi_int(misc, "led_mode", 0),
+        "motion_armed": bool(_cgi_int(params, "alarm_motion_armed")),
+        "motion_sensitivity": _cgi_int(params, "alarm_motion_sensitivity", 5),
+        "sound_armed": bool(_cgi_int(params, "alarm_sounddetect_armed")),
+        "sound_sensitivity": _cgi_int(
+            params, "alarm_sounddetect_sensitivity", 0),
+    }
+
+_MJPEG_MOVE = {"up": (0, 1), "down": (2, 3), "left": (4, 5),
+               "right": (6, 7)}
+_MJPEG_DECODER = {"center": 25, "patrol_v": 26, "patrol_v_stop": 27,
+                  "patrol_h": 28, "patrol_h_stop": 29}
+_MJPEG_IMAGE = {  # ação -> (param do camera_control, mínimo, máximo)
+    "resolution": (0, 8, 32), "brightness": (1, 0, 255),
+    "contrast": (2, 0, 6), "mode": (3, 0, 2), "flip": (5, 0, 3),
+}
+
+def _mjpeg_set_alarm(cam, changes):
+    """set_alarm.cgi preservando tudo: lê get_params e reenvia o
+    conjunto completo, mudando só o que foi pedido."""
+    params = _cgi_vars(mjpeg_cgi(cam, "/get_params.cgi"))
+    send = {
+        "motion_armed": _cgi_int(params, "alarm_motion_armed"),
+        "motion_sensitivity": _cgi_int(params, "alarm_motion_sensitivity", 5),
+        "input_armed": _cgi_int(params, "alarm_input_armed"),
+        "iolinkage": _cgi_int(params, "alarm_iolinkage"),
+        "mail": _cgi_int(params, "alarm_mail"),
+        "upload_interval": _cgi_int(params, "alarm_upload_interval"),
+        "schedule_enable": _cgi_int(params, "alarm_schedule_enable"),
+        "ioin_level": _cgi_int(params, "alarm_ioin_level", 1),
+        "ioout_level": _cgi_int(params, "alarm_ioout_level"),
+        "http": _cgi_int(params, "alarm_http"),
+        "http_url": str(params.get("alarm_http_url", "")).strip().strip("'\""),
+        "preset": _cgi_int(params, "alarm_preset"),
+        "sounddetect_armed": _cgi_int(params, "alarm_sounddetect_armed"),
+        "sounddetect_sensitivity": _cgi_int(
+            params, "alarm_sounddetect_sensitivity"),
+    }
+    for day in ("sun", "mon", "tue", "wed", "thu", "fri", "sat"):
+        for i in range(3):
+            send["schedule_%s_%d" % (day, i)] = _cgi_int(
+                params, "alarm_schedule_%s_%d" % (day, i))
+    send.update(changes)
+    return mjpeg_cgi(cam, "/set_alarm.cgi", send)
+
+def _mjpeg_set_misc(cam, changes):
+    """set_misc.cgi preservando patrulha/presets: reenvia o que leu."""
+    misc = _cgi_vars(mjpeg_cgi(cam, "/get_misc.cgi"))
+    send = {k: _cgi_int(misc, k) for k in misc}
+    send.update(changes)
+    return mjpeg_cgi(cam, "/set_misc.cgi", send)
+
+def mjpeg_control(cam, action, value=None, confirm=False, sleeper=None):
+    """Um controle da Netwave. Devolve {ok, supported, message} e,
+    quando lê de volta, o estado novo em 'status'."""
+    action = str(action or "").strip().lower()
+    if not is_mjpeg(cam):
+        return {"ok": False, "supported": False,
+                "message": "Esta câmera não é do tipo MJPEG antigo."}
+    if not cam.get("mjpeg_controls", 1):
+        return {"ok": False, "supported": True,
+                "message": "Os controles desta câmera estão desligados "
+                           "no Cam D. Ligue em Controles para usar."}
+    sleeper = sleeper or time.sleep
+    try:
+        if action in _MJPEG_MOVE:
+            start, stop = _MJPEG_MOVE[action]
+            mjpeg_cgi(cam, "/decoder_control.cgi", {"command": start})
+            sleeper(0.6)  # giro curto, igual ao PTZ ONVIF
+            mjpeg_cgi(cam, "/decoder_control.cgi", {"command": stop})
+            message = "A câmera aceitou o comando de girar."
+        elif action == "stop":
+            for stop in (1, 3, 5, 7, 27, 29):
+                mjpeg_cgi(cam, "/decoder_control.cgi", {"command": stop})
+            message = "Comando de parar enviado para a câmera."
+        elif action in _MJPEG_DECODER:
+            mjpeg_cgi(cam, "/decoder_control.cgi",
+                      {"command": _MJPEG_DECODER[action]})
+            message = "Comando enviado para a câmera."
+        elif action in ("preset_set", "preset_go"):
+            number = int(value)
+            if not 1 <= number <= 16:
+                raise ValueError("Posição salva inválida: use de 1 a 16.")
+            command = 30 + 2 * (number - 1) + (0 if action == "preset_set" else 1)
+            mjpeg_cgi(cam, "/decoder_control.cgi", {"command": command})
+            message = ("Posição %d salva." % number if action == "preset_set"
+                       else "Indo para a posição %d." % number)
+        elif action in _MJPEG_IMAGE:
+            param, low, high = _MJPEG_IMAGE[action]
+            number = int(value)
+            if action == "resolution" and number not in (8, 32):
+                raise ValueError("Resolução inválida: 320x240 ou 640x480.")
+            if not low <= number <= high:
+                raise ValueError("Valor fora do limite desta câmera.")
+            mjpeg_cgi(cam, "/camera_control.cgi",
+                      {"param": param, "value": number})
+            message = "Ajuste de imagem enviado para a câmera."
+        elif action == "fps":
+            number = int(value)
+            if number not in MJPEG_RATE:
+                raise ValueError("Quadros por segundo inválidos.")
+            with _db_lock, db() as c:
+                c.execute("UPDATE cameras SET mjpeg_fps=? WHERE id=?",
+                          (number, cam["id"]))
+            cam = dict(cam, mjpeg_fps=number)
+            message = ("Taxa do vídeo ajustada (vale ao reabrir o ao "
+                       "vivo/gravação).")
+        elif action == "led":
+            number = int(value)
+            if number not in (0, 1, 2):
+                raise ValueError("Modo do LED inválido.")
+            _mjpeg_set_misc(cam, {"led_mode": number})
+            message = "Modo do LED enviado para a câmera."
+        elif action in ("motion_armed", "sound_armed"):
+            key = ("motion_armed" if action == "motion_armed"
+                   else "sounddetect_armed")
+            _mjpeg_set_alarm(cam, {key: 1 if value else 0})
+            message = "Alarme da câmera atualizado."
+        elif action in ("motion_sensitivity", "sound_sensitivity"):
+            number = int(value)
+            if not 0 <= number <= 9:
+                raise ValueError("Sensibilidade inválida: use de 0 a 9.")
+            key = ("motion_sensitivity" if action == "motion_sensitivity"
+                   else "sounddetect_sensitivity")
+            _mjpeg_set_alarm(cam, {key: number})
+            message = "Sensibilidade do alarme atualizada."
+        elif action == "reboot":
+            if not confirm:
+                return {"ok": False, "supported": True,
+                        "message": "Confirme para reiniciar a câmera."}
+            mjpeg_cgi(cam, "/reboot.cgi", timeout=4)
+            message = ("Reiniciando a câmera; ela volta em cerca de "
+                       "1 minuto.")
+        else:
+            return {"ok": False, "supported": True,
+                    "message": "Controle desconhecido."}
+    except ValueError as exc:
+        return {"ok": False, "supported": True, "message": str(exc)}
+    except Exception:
+        return {"ok": False, "supported": True,
+                "message": "A câmera não respondeu ao controle. "
+                           "Confira se ela está ligada e no IP certo."}
+    log("Câmera %d: controle MJPEG (%s) aceito" % (cam.get("id") or 0, action))
+    result = {"ok": True, "supported": True, "message": message}
+    if action not in ("reboot",) and action not in _MJPEG_MOVE \
+            and action != "stop":
+        status = mjpeg_status(cam)
+        if status.get("ok"):
+            result["status"] = status
+    return result
+
 # --------------------------------------------------------------------------
 # ONVIF PTZ e áudio de saída (v1.3.1, para o APK)
 #
@@ -1714,6 +2006,11 @@ def ptz_camera(cam, direction, requester=None, port_checker=None,
     """Gira a câmera via ONVIF PTZ: ContinuousMove curto (~0,6 s) + Stop.
     direction='stop' manda só o Stop. Nunca finge suporte."""
     direction = str(direction or "").strip().lower()
+    if is_mjpeg(cam):
+        # Netwave gira pelo CGI, não pelo ONVIF (APK usa esta rota).
+        if direction == "center":
+            return mjpeg_control(cam, "center")
+        return mjpeg_control(cam, direction)
     if direction not in PTZ_DIRECTIONS and direction != "stop":
         return {"ok": False, "supported": False,
                 "message": "Direção inválida: use left, right, up, down "
@@ -1769,6 +2066,10 @@ def talk_test_camera(cam, requester=None, port_checker=None):
     """Verifica se a câmera anuncia saída de áudio (falar de volta) via
     ONVIF. Não envia áudio nenhum e não finge sucesso: sem confirmação,
     supported=False."""
+    if is_mjpeg(cam):
+        return {"ok": False, "supported": False,
+                "message": "Esta câmera antiga não tem áudio, então "
+                           "falar por ela não está disponível."}
     if not cam or not (cam.get("host") or "").strip():
         return {"ok": False, "supported": False,
                 "message": "Esta câmera ainda não foi cadastrada, então "
@@ -1841,13 +2142,24 @@ def _set_ip_notice(cam_id, notice, updated_at=None):
             c.execute("UPDATE cameras SET ip_notice=?, ip_updated_at=? WHERE id=?",
                       (notice, updated_at, cam_id))
 
+def mjpeg_device_id(cam, ip):
+    """Identidade da Netwave: campo id do /get_status.cgi (MAC sem
+    dois-pontos). Sem ONVIF nesta câmera."""
+    trial = dict(cam, host=ip)
+    try:
+        text = mjpeg_cgi(trial, "/get_status.cgi", timeout=3)
+    except Exception:
+        return ""
+    found = _cgi_vars(text).get("id", "").strip().strip("'\"").lower()
+    return ("netwave|" + found) if found else ""
+
 def learn_device_id(cam, getter=None):
     """Guarda a série ONVIF da câmera enquanto ela está no IP certo,
     para desambiguar uma futura troca de IP. Não sobrescreve série
     já conhecida."""
     if cam.get("device_id") or _ipv4(cam.get("host")) is None:
         return cam.get("device_id") or ""
-    getter = getter or onvif_device_id
+    getter = getter or (mjpeg_device_id if is_mjpeg(cam) else onvif_device_id)
     try:
         device_id = getter(cam, (cam.get("host") or "").strip())
     except Exception:
@@ -1882,7 +2194,8 @@ def rediscover_camera(cam_id, now=None, force=False, scanner=None,
     _rediscovery_last_attempt[cam_id] = now
     scanner = scanner or scan_rtsp_candidates
     verifier = verifier or verify_candidate
-    getter = device_id_getter or onvif_device_id
+    getter = device_id_getter or (mjpeg_device_id if is_mjpeg(cam)
+                                  else onvif_device_id)
     old_host = (cam.get("host") or "").strip()
     try:
         # Confirma que o IP atual realmente falhou antes de varrer:
@@ -2192,6 +2505,18 @@ def register_event(cam, settings, detection=None):
 
 _detection_semaphore = threading.Semaphore(1)
 _detection_slots = {"n": 1}
+
+_detection_threads = set()
+_detection_threads_lock = threading.Lock()
+
+def ensure_detection_loop(cam_id):
+    with _detection_threads_lock:
+        if cam_id in _detection_threads:
+            return False
+        _detection_threads.add(cam_id)
+    threading.Thread(target=detection_loop, args=(cam_id,),
+                     daemon=True).start()
+    return True
 
 def detection_loop(cam_id):
     """Um laço por câmera; o semáforo limita quantas analisam ao mesmo tempo.
@@ -3089,7 +3414,7 @@ PWA_MANIFEST = {
 }
 
 SERVICE_WORKER_JS = r"""
-const CACHE = 'cameras-shell-v1.7.1';
+const CACHE = 'cameras-shell-v1.8.0';
 const SHELL = ['/', '/manifest.webmanifest', '/icons/icon-192.png',
                '/icons/icon-512.png', '/icons/icon-maskable-512.png'];
 self.addEventListener('install', e => {
@@ -3400,8 +3725,23 @@ class Handler(BaseHTTPRequestHandler):
                 extra = (" Vou procurar a câmera na rede caso o IP dela "
                          "tenha mudado; aguarde um pouco e teste de novo."
                          if searching else "")
-                self.send_json({"error": "não consegui pegar a foto da câmera. "
-                                         "Confira IP, senha da Conexão NVR, caminho e transporte (UDP/TCP)." + extra}, 502)
+                dica = ("Confira IP, usuário e senha da câmera antiga."
+                        if is_mjpeg(cam) else
+                        "Confira IP, senha da Conexão NVR, caminho e "
+                        "transporte (UDP/TCP).")
+                self.send_json({"error": "não consegui pegar a foto da "
+                                         "câmera. " + dica + extra}, 502)
+            return
+        m = re.match(r"^/api/cameras/(\d+)/mjpeg-status$", path)
+        if m:
+            if not self.require_auth():
+                return
+            cam = get_camera(int(m.group(1)))
+            if not cam:
+                self.send_json({"ok": False, "supported": False,
+                                "message": "Câmera não encontrada."}, 404)
+                return
+            self.send_json(mjpeg_status(cam))
             return
         m = re.match(r"^/api/cameras/(\d+)/live\.mjpg$", path)
         if m:
@@ -3603,6 +3943,27 @@ class Handler(BaseHTTPRequestHandler):
         if not self.require_auth():
             return
         data = self.read_json()
+        if path == "/api/cameras/new":
+            with _db_lock, db() as c:
+                cur = c.execute(
+                    "INSERT INTO cameras(name) VALUES(?)",
+                    (str(data.get("name") or "Nova câmera")[:60],))
+                new_id = cur.lastrowid
+            ensure_detection_loop(new_id)
+            self.send_json(public_camera(get_camera(new_id)))
+            return
+        m = re.match(r"^/api/cameras/(\d+)/mjpeg-control$", path)
+        if m:
+            cam = get_camera(int(m.group(1)))
+            if not cam:
+                self.send_json({"ok": False, "supported": False,
+                                "message": "Câmera não encontrada."}, 404)
+                return
+            result = mjpeg_control(cam, data.get("action"),
+                                   data.get("value"),
+                                   confirm=bool(data.get("confirm")))
+            self.send_json(result, 200 if result["ok"] else 400)
+            return
         m = re.match(r"^/api/cameras/(\d+)$", path)
         if m:
             cam_id = int(m.group(1))
@@ -3629,7 +3990,7 @@ class Handler(BaseHTTPRequestHandler):
                         "detect_vehicle", "detect_animal",
                         "zone_enabled", "watch_enabled", "mon_tamper",
                         "mon_loiter", "mon_before_after",
-                        "mon_record_zone_only"):
+                        "mon_record_zone_only", "mjpeg_controls"):
                 if key in data:
                     fields[key] = 1 if data[key] else 0
             try:
@@ -3664,6 +4025,17 @@ class Handler(BaseHTTPRequestHandler):
                         0.95, max(0.1, float(data["detect_confidence"])))
                 except (TypeError, ValueError):
                     pass
+            if "mjpeg_fps" in data:
+                try:
+                    fps = int(data["mjpeg_fps"])
+                    if fps in MJPEG_RATE:
+                        fields["mjpeg_fps"] = fps
+                except (TypeError, ValueError):
+                    pass
+            if fields.get("path_mode") not in (None, "auto", "/onvif1",
+                                               "/onvif2", "custom", "mjpeg"):
+                self.send_json({"error": "caminho do vídeo inválido"}, 400)
+                return
             if data.get("password"):
                 fields["password_enc"] = encrypt_text(str(data["password"]))
             if data.get("clear_password"):
@@ -3977,6 +4349,7 @@ img.big{width:100%;border-radius:12px;background:#111;aspect-ratio:16/9;object-f
 <p><small>Toque numa câmera para abrir o ao vivo. Arraste o botão dela para o lugar certo da casa (a posição fica salva).</small></p>
 <div id="houseMap"></div></details>
 <div id="camGrid" class="grid"></div>
+<p style="text-align:center"><button class="act alt" onclick="addCamera()">➕ Adicionar câmera</button></p>
 </section>
 
 <section id="tab-eventos" style="display:none"><h2>Alertas (pessoa, carro e animal)</h2>
@@ -4172,6 +4545,54 @@ function renderCameras(){
       <button class="act alt" onclick="testSnap(${c.id})">Testar foto</button>
       ${c.configured?`<button class="act alt" onclick="rediscoverNow(${c.id})">Procurar câmera agora</button>`:''}
     </div>
+    ${c.path_mode==='mjpeg'?`
+    <details class="fold" id="mjpeg-${c.id}" ontoggle="if(this.open)mjpegLoad(${c.id})"><summary>🎛️ Controles da câmera antiga (Netwave)</summary>
+      ${switchRow('Controles ligados','mjpegon-'+c.id,c.mjpeg_controls)}
+      <p><small>Desligar os controles não apaga nada: só impede girar/ajustar por aqui. Esta câmera não tem áudio e a imagem é 320×240 ou 640×480.</small></p>
+      <div class="row">
+        <button class="act alt" onclick="mjpegCtl(${c.id},'left')">⬅️</button>
+        <button class="act alt" onclick="mjpegCtl(${c.id},'up')">⬆️</button>
+        <button class="act alt" onclick="mjpegCtl(${c.id},'center')">🎯 Centro</button>
+        <button class="act alt" onclick="mjpegCtl(${c.id},'down')">⬇️</button>
+        <button class="act alt" onclick="mjpegCtl(${c.id},'right')">➡️</button>
+        <button class="act alt" onclick="mjpegCtl(${c.id},'stop')">⏹️ Parar</button>
+      </div>
+      <div class="row">
+        <button class="act alt" onclick="mjpegCtl(${c.id},'patrol_h')">↔️ Patrulha horizontal</button>
+        <button class="act alt" onclick="mjpegCtl(${c.id},'patrol_v')">↕️ Patrulha vertical</button>
+      </div>
+      <label>Posição salva (1 a 8)</label>
+      <div class="row"><select id="mjpreset-${c.id}">${[1,2,3,4,5,6,7,8].map(n=>`<option value="${n}">${n}</option>`).join('')}</select>
+      <button class="act alt" onclick="mjpegCtl(${c.id},'preset_set',Number($('mjpreset-${c.id}').value))">💾 Salvar aqui</button>
+      <button class="act alt" onclick="mjpegCtl(${c.id},'preset_go',Number($('mjpreset-${c.id}').value))">▶ Ir</button></div>
+      <label>Resolução</label>
+      <select id="mjres-${c.id}" onchange="mjpegCtl(${c.id},'resolution',Number(this.value))">
+        <option value="8">320×240 (leve)</option><option value="32">640×480</option></select>
+      <label>Brilho</label><input id="mjbright-${c.id}" type="range" min="0" max="255" value="100" onchange="mjpegCtl(${c.id},'brightness',Number(this.value))">
+      <label>Contraste</label><input id="mjcontrast-${c.id}" type="range" min="0" max="6" value="4" onchange="mjpegCtl(${c.id},'contrast',Number(this.value))">
+      <label>Modo de imagem</label>
+      <select id="mjmode-${c.id}" onchange="mjpegCtl(${c.id},'mode',Number(this.value))">
+        <option value="0">50 Hz (interno)</option><option value="1">60 Hz (interno)</option><option value="2">Externo</option></select>
+      <label>Virar imagem</label>
+      <select id="mjflip-${c.id}" onchange="mjpegCtl(${c.id},'flip',Number(this.value))">
+        <option value="0">Normal</option><option value="1">Virada</option><option value="2">Espelhada</option><option value="3">Virada + espelhada</option></select>
+      <label>Quadros por segundo do vídeo</label>
+      <select id="mjfps-${c.id}" onchange="mjpegCtl(${c.id},'fps',Number(this.value))">
+        ${[[0,'Máximo'],[20,'20'],[15,'15'],[10,'10'],[5,'5'],[2,'2'],[1,'1']].map(o=>`<option value="${o[0]}" ${c.mjpeg_fps===o[0]?'selected':''}>${o[1]}</option>`).join('')}</select>
+      <label>LED da câmera</label>
+      <select id="mjled-${c.id}" onchange="mjpegCtl(${c.id},'led',Number(this.value))">
+        <option value="0">Piscando (padrão)</option><option value="1">Ligado</option><option value="2">Desligado</option></select>
+      ${switchRow('Alarme de movimento da própria câmera','mjmotion-'+c.id,false)}
+      <label>Sensibilidade do movimento (0 = mais sensível, 9 = menos)</label>
+      <input id="mjmotionsens-${c.id}" type="number" min="0" max="9" value="5" onchange="mjpegCtl(${c.id},'motion_sensitivity',Number(this.value))">
+      ${switchRow('Alarme de som da própria câmera','mjsound-'+c.id,false)}
+      <label>Sensibilidade do som (0 a 9)</label>
+      <input id="mjsoundsens-${c.id}" type="number" min="0" max="9" value="0" onchange="mjpegCtl(${c.id},'sound_sensitivity',Number(this.value))">
+      <p><small>O alarme da própria câmera é dela (foto por e-mail/FTP dela, se configurado nela). O alerta de pessoa do Cam D é o interruptor em Editar câmera.</small></p>
+      <div class="row"><button class="act alt" onclick="mjpegLoad(${c.id})">🔄 Atualizar estado</button>
+      <button class="act alt" onclick="mjpegReboot(${c.id})">🔁 Reiniciar câmera</button></div>
+      <p id="mjmsg-${c.id}"></p>
+    </details>`:''}
     <details class="fold" id="zone-${c.id}" ontoggle="if(this.open)initZone(${c.id})"><summary>🎯 Zona de alerta ${c.zone_enabled?'(ligada)':'(desligada)'}</summary>
       <p><small>Toque na foto para marcar os cantos da área (3 ou mais pontos). Com a zona ligada, só alerta se <b>qualquer parte</b> da pessoa, carro ou animal tocar a área. Sem zona ou desligada, alerta como antes.</small></p>
       <div class="zonewrap"><img id="zoneimg-${c.id}" alt="" ${c.configured?`src="/api/cameras/${c.id}/snapshot.jpg?t=${Date.now()}"`:''}><canvas id="zonecv-${c.id}"></canvas></div>
@@ -4199,14 +4620,16 @@ function renderCameras(){
       <label>IP da câmera (só o número, ex.: 192.168.0.25)</label><input id="host-${c.id}" value="${esc(c.host)}" placeholder="192.168.0.25">
       <label>Porta</label><input id="port-${c.id}" type="number" value="${c.port}">
       <label>Usuário</label><input id="user-${c.id}" value="${esc(c.username)}">
-      <label>Senha da Conexão NVR ${c.has_password?'(já salva; deixe em branco para manter)':''}</label>
+      <label>Senha da câmera ${c.has_password?'(já salva; deixe em branco para manter)':'(na Netwave após reset, pode ser vazia)'}</label>
       <input id="pass-${c.id}" type="password" autocomplete="new-password">
+      ${switchRow('Senha vazia (apagar a senha salva)','clearpass-'+c.id,false)}
       <label>Caminho do vídeo</label>
       <select id="path-${c.id}">
         <option value="auto" ${c.path_mode==='auto'?'selected':''}>Automático (segue a qualidade)</option>
         <option value="/onvif2" ${c.path_mode==='/onvif2'?'selected':''}>/onvif2 — vídeo leve</option>
         <option value="/onvif1" ${c.path_mode==='/onvif1'?'selected':''}>/onvif1 — vídeo principal</option>
         <option value="custom" ${c.path_mode==='custom'?'selected':''}>Personalizado</option>
+        <option value="mjpeg" ${c.path_mode==='mjpeg'?'selected':''}>Câmera antiga MJPEG (Netwave/Foscam, porta 80)</option>
       </select>
       <label>Caminho personalizado</label><input id="custom-${c.id}" value="${esc(c.custom_path)}">
       <label>Transporte</label>
@@ -4348,7 +4771,7 @@ async function saveCamera(id){
     rec_event:$('recevent-'+id).checked,rec24:$('rec24-'+id).checked,
     quality:$('quality-'+id).value,schedule:$('schedule-'+id).value,area:$('area-'+id).value,
     sensitivity:$('sens-'+id).value,retention_days:$('retention-'+id).value,
-    password:$('pass-'+id).value};
+    password:$('pass-'+id).value,clear_password:$('clearpass-'+id).checked};
   try{
     await api('/api/cameras/'+id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     $('msg-'+id).textContent='Salvo ✅'; loadAll(false);
@@ -4358,6 +4781,54 @@ async function testSnap(id){
   const img=$('snap-'+id); img.style.display='block';
   img.src='/api/cameras/'+id+'/snapshot.jpg?t='+Date.now();
   img.onerror=()=>{alert('Não consegui pegar a foto. Confira IP, senha da Conexão NVR, caminho e transporte (UDP/TCP).');};
+}
+function mjpegApply(id,st){
+  if(!st||!st.ok)return;
+  const set=(k,v)=>{const el=$(k+'-'+id);if(el)el.value=v;};
+  set('mjres',st.resolution);set('mjbright',st.brightness);
+  set('mjcontrast',st.contrast);set('mjmode',st.mode);set('mjflip',st.flip);
+  set('mjfps',st.fps);set('mjled',st.led_mode);
+  set('mjmotionsens',st.motion_sensitivity);set('mjsoundsens',st.sound_sensitivity);
+  const mo=$('mjmotion-'+id);if(mo)mo.checked=!!st.motion_armed;
+  const so=$('mjsound-'+id);if(so)so.checked=!!st.sound_armed;
+}
+function mjpegBind(id){
+  const on=$('mjpegon-'+id);
+  if(on&&!on.dataset.bound){on.dataset.bound='1';
+    on.onchange=async()=>{try{await api('/api/cameras/'+id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mjpeg_controls:on.checked})});
+      $('mjmsg-'+id).textContent=on.checked?'Controles ligados ✅':'Controles desligados (nada foi apagado).';
+      const c=cameras.find(k=>k.id===id);if(c)c.mjpeg_controls=on.checked;
+    }catch(e){$('mjmsg-'+id).textContent='⚠ '+e.message;}};}
+  const mo=$('mjmotion-'+id);
+  if(mo&&!mo.dataset.bound){mo.dataset.bound='1';mo.onchange=()=>mjpegCtl(id,'motion_armed',mo.checked);}
+  const so=$('mjsound-'+id);
+  if(so&&!so.dataset.bound){so.dataset.bound='1';so.onchange=()=>mjpegCtl(id,'sound_armed',so.checked);}
+}
+async function mjpegLoad(id){
+  mjpegBind(id);
+  try{const st=await api('/api/cameras/'+id+'/mjpeg-status');
+    if(st.ok){mjpegApply(id,st);$('mjmsg-'+id).textContent='Estado lido da câmera ✅';}
+    else $('mjmsg-'+id).textContent='⚠ '+(st.message||'sem resposta');
+  }catch(e){$('mjmsg-'+id).textContent='⚠ '+e.message;}
+}
+async function mjpegCtl(id,action,value,confirm){
+  const m=$('mjmsg-'+id);if(m)m.textContent='Enviando…';
+  try{const r=await api('/api/cameras/'+id+'/mjpeg-control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:action,value:value,confirm:!!confirm})});
+    if(m)m.textContent=(r.ok?'✅ ':'⚠ ')+(r.message||'');
+    if(r.status)mjpegApply(id,r.status);
+    if(action==='fps'){const c=cameras.find(k=>k.id===id);if(c)c.mjpeg_fps=value;}
+  }catch(e){if(m)m.textContent='⚠ '+e.message;}
+}
+function mjpegReboot(id){
+  if(confirm('Reiniciar esta câmera agora? Ela some por cerca de 1 minuto.'))mjpegCtl(id,'reboot',null,true);
+}
+async function addCamera(){
+  try{const c=await api('/api/cameras/new',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Nova câmera'})});
+    await loadAll(true);
+    const el=document.getElementById('edit-'+c.id);
+    if(el){el.open=true;el.scrollIntoView({behavior:'smooth'});}
+    alert('Câmera adicionada. Preencha IP, porta, usuário, senha e o caminho do vídeo, depois Salvar câmera.');
+  }catch(e){alert(e.message);}
 }
 async function rediscoverNow(id){
   try{const r=await api('/api/cameras/'+id+'/rediscover',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
@@ -4690,8 +5161,8 @@ def main():
     threading.Thread(target=cleanup_loop, daemon=True).start()
     threading.Thread(target=drive_loop, daemon=True).start()
     threading.Thread(target=rediscovery_monitor_loop, daemon=True).start()
-    for cam_id in range(1, 6):
-        threading.Thread(target=detection_loop, args=(cam_id,), daemon=True).start()
+    for cam in get_cameras():
+        ensure_detection_loop(cam["id"])
     def shutdown(signum, _frame):
         with workers.lock:
             for key in list(workers.procs):
